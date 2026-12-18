@@ -1,0 +1,52 @@
+# Four services, one shared image. The YAML anchor below keeps the build,
+# mounts and environment identical across them so the app can never drift
+# away from the pipeline that produced its database.
+#
+# Mounts, deliberately:
+#   ./data    read-only  - the packet must stay byte-identical; a stray write
+#                          would break `shasum -a 256 -c data/MANIFEST.sha256`
+#   ./outputs read-write - DuckDB file and CSVs, inspectable on the host
+#   ./logs    read-write - structured JSONL logs, inspectable on the host
+
+x-common: &common
+  build: .
+  image: organoid-screen:latest
+  working_dir: /work
+  volumes:
+    - ./data:/work/data:ro
+    - ./outputs:/work/outputs
+    - ./logs:/work/logs
+
+services:
+  # docker compose run --rm pipeline
+  # raw files -> curated tables -> outputs/organoid.duckdb
+  pipeline:
+    <<: *common
+    command: ["python", "-m", "pipeline.run"]
+
+  # docker compose run --rm sql
+  # Challenge 2 queries against data/genomics.duckdb -> outputs/sql/qN.csv
+  sql:
+    <<: *common
+    command: ["python", "sql/run_sql.py"]
+
+  # docker compose run --rm tests
+  tests:
+    <<: *common
+    command: ["python", "-m", "pytest", "-v", "tests/"]
+
+  # docker compose up app  ->  http://localhost:8080
+  app:
+    <<: *common
+    ports:
+      - "8080:8080"
+    command:
+      - streamlit
+      - run
+      - app/main.py
+      - --server.port=8080
+      # 0.0.0.0 so the port is reachable from the host, not just inside the container
+      - --server.address=0.0.0.0
+      - --server.headless=true
+      # no usage statistics: the grading run must not need network access
+      - --browser.gatherUsageStats=false

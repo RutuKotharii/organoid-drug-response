@@ -1,0 +1,134 @@
+# Facts from data/raw/bench_notes.md, transcribed by hand into structured form.
+#
+# WHY BY HAND (decision D12): the notes are informal prose written by three
+# people with inconsistent dates and phrasing. Rules over that text would be
+# fragile and would fail SILENTLY on the next batch, which is the worst
+# possible failure mode for data nobody can see is missing. Transcribing them
+# is explicit, reviewable and testable, and it is honest that a human did the
+# interpreting.
+#
+# The pipeline still runs keyword triage over bench_notes.md independently. A
+# note that trips triage but has no annotation here is reported, so an unread
+# note is surfaced rather than missed.
+#
+# Every entry quotes its source line so a reviewer can check the transcription
+# against the original without trusting me.
+
+plates:
+  MC384-10234:
+    - action: exclude_rows
+      rows: [P]
+      source: "bench_notes.md, Mon 11/2 - JK"
+      quote: >-
+        Row P of 10234 looked dry when I checked at 5pm, the plate was on the
+        bottom shelf right next to the fan.
+      reason: >-
+        Row dried out during incubation. Confirmed independently by the data:
+        row P's own VEHICLE wells read 157,764 against a plate vehicle median
+        of 222,903 (71%), and a drug cannot dim its own controls. Row O is
+        also low but its vehicle wells are normal, and it is the osimertinib
+        pair on an EGFR L858R line, so row O is real biology and is KEPT.
+
+  MC384-10235:
+    - action: note
+      source: "bench_notes.md, Fri 11/6 - JK"
+      quote: >-
+        10235 went into the reader rotated (A1 at the back-right corner) -
+        only noticed after the read. Didn't re-read because the CTG signal was
+        already ~30 min past the window.
+      reason: >-
+        Corroborates the 180-degree rotation that the pipeline detects on its
+        own from inverted control wells (decision D1). Recorded for
+        provenance; the correction itself is data-driven, not note-driven, so
+        it would still fire on an unrecorded rotation.
+
+  MC384-10236:
+    - action: prefer_read
+      keep_read_time: "2026-11-07 10:50:14"
+      supersede_read_time: "2026-11-07 10:17:05"
+      source: "bench_notes.md, Sat 11/7 - RS"
+      quote: >-
+        Realised I put 10236 in before the 10-min room-temp equilibration, so
+        I re-read it about 30 min later together with 10238.
+      reason: >-
+        The first read was taken at 19.4 C against 23.2-24.1 C for every other
+        plate in the batch, and its median signal is 39% lower (96,084 vs
+        157,267). Luminescence is temperature-dependent, so the cold read is
+        an instrument artifact. The superseded read is kept in the database,
+        flagged, not deleted.
+
+  MC384-10237:
+    - action: flag
+      severity: warning
+      source: "bench_notes.md, Sat 11/7 - RS"
+      quote: >-
+        On 10237 the multichannel was sticking while adding CTG - some wells
+        may have gotten less reagent.
+      reason: >-
+        Uneven reagent delivery inflates well-to-well variance. Visible in the
+        data: rows E and F are replicates of the same compound (SN-38) yet
+        read 112,891 and 72,716, a 55% gap. No specific wells are named in the
+        note, so nothing is excluded; the plate is flagged and left to QC.
+
+  MC384-10238:
+    - action: correct_model
+      from: ORG-OV-091
+      to: ORG-OV-019
+      source: "bench_notes.md, 3 Nov - EH"
+      quote: >-
+        Seeded 10236 (PA-007), 10237 (BR-045) and 10238 for Raj. 10238 is the
+        OV-019 line - I think the ID on the run sheet is wrong, please
+        double-check.
+      reason: >-
+        ORG-OV-091 does not exist in model_registry.csv; ORG-OV-019 does.
+        Consistent with a digit transposition (019 -> 091). Supported
+        independently by the biology: ORG-OV-019 is a BRCA1 high-grade serous
+        line, and this plate's olaparib rows fall to roughly 25% viability at
+        the top dose, which is the expected PARP-inhibitor response.
+
+    - action: flag
+      severity: warning
+      source: "bench_notes.md, Wed 11/4 - RS"
+      quote: >-
+        OV-019 flask looked a bit cloudy before seeding. Possible
+        contamination? Sent a sample for mycoplasma testing; results pending.
+      reason: >-
+        Unresolved contamination risk. Cannot be settled from the data in this
+        packet. Every result from this plate carries the caveat until the
+        mycoplasma result is available.
+
+  MC384-10239:
+    - action: discard_run
+      source: "bench_notes.md, Wed 11/4 - RS"
+      quote: "10239 (PA-028) slipped off the cart during transfer. Discarded."
+      reason: >-
+        Seeded but never treated or read, and no reader export exists. Loaded
+        as a registered run with status 'discarded' so its absence from the
+        results is explainable rather than invisible.
+
+# Notes that were read and deliberately judged to need no action. Listed so
+# that "I didn't notice it" and "I decided it didn't matter" stay
+# distinguishable.
+dismissed:
+  - source: "bench_notes.md, Mon 11/2 - JK"
+    quote: "Humidity pan in incubator 3 was nearly empty - topped it up."
+    reason: >-
+      Environmental context for the MC384-10234 row P artifact, which is
+      already handled above. No separate action.
+
+  - source: "bench_notes.md, Thu 11/5 - JK"
+    quote: "-80 freezer B alarm overnight, temps fine, nothing moved."
+    reason: "Explicitly no impact: temperatures held and no material was affected."
+
+  - source: "bench_notes.md, Tue 11/3 - JK"
+    quote: "Dosed 10233 + 10234 on the Echo, Layout A, no errors."
+    reason: "Confirms nothing went wrong."
+
+  - source: "bench_notes.md, 2 Nov - EH"
+    quote: >-
+      Seeded 10235 with CR-031 (from the P17 flask, the one Raj split 1:6 last
+      week).
+    reason: >-
+      Passage provenance. Not needed for Challenge 1 processing, but it is the
+      same P17 flask that Challenge 3's culture log tracks, so it is recorded
+      rather than dropped.

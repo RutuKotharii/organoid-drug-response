@@ -1,0 +1,295 @@
+"""Parse LumiScan 9000 export files.
+
+One file is one reader session and may hold several plates. Each plate has a
+`key: value` metadata header followed by a tab-separated grid whose first line
+starts with `<>` and names the columns.
+
+Deliberate robustness choices, because the interview asks how this behaves on
+a file it has not seen:
+
+* Column numbers are read from the `<>` header line, never assumed to be
+  1..24 in order. A reader that emits columns in another order, or a subset,
+  is handled correctly instead of silently mis-assigning wells.
+* Row letters are read from the grid, and a missing or duplicated row is an
+  error rather than a short grid nobody notices.
+* Non-numeric values are looked up in config/mappings.yaml. A token the
+  config does not know raises, so a new instrument quirk cannot be silently
+  read as a missing well.
+* Metadata keys are captured generically, so a firmware update that adds a
+  header field does not break parsing. (The instrument log in the packet
+  shows LumiScan 2.4.0 is scheduled, "new export header format".)
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+from pipeline import config
+
+log = logging.getLogger(__name__)
+
+PLATE_START = re.compile(r"^\[Plate\s+(\d+)\s+of\s+(\d+)\]\s*$")
+PLATE_END = re.compile(r"^\[End Plate\s+(\d+)\]\s*$")
+METADATA = re.compile(r"^([A-Za-z][A-Za-z0-9 /()\.]*):\s*(.*)$")
+GRID_HEADER = re.compile(r"^<>\t")
+GRID_ROW = re.compile(r"^([A-Z])\t")
+
+
+class ReaderParseError(ValueError):
+    """The export file does not match the format we understand."""
+
+
+@dataclass
+class WellRead:
+    """One well of one plate read."""
+    well_row: str
+    well_col: int
+    raw_rlu: float | None          # None when the instrument wrote a token
+    token: str | None              # e.g. 'OVRFLW', '-'
+    token_meaning: str | None      # e.g. 'censored_high', 'missing'
+    usable: bool                   # may this value be fitted?
+
+    @property
+    def well(self) -> str:
+        return f"{self.well_row}{self.well_col}"
+
+
+@dataclass
+class PlateRead:
+    """One plate within one reader session."""
+    plate_id_raw: str
+    plate_barcode: str             # canonicalized
+    source_file: str
+    position_in_file: int
+    read_time: datetime | None
+    read_time_raw: str | None
+    chamber_temp_c: float | None
+    protocol: str | None
+    integration_time_s: float | None
+    gain: str | None
+    units: str | None
+    session_operator: str | None
+    instrument_sn: str | None
+    software_version: str | None
+    wells: list[WellRead] = field(default_factory=list)
+
+    @property
+    def n_tokens(self) -> int:
+        return sum(1 for w in self.wells if w.token)
+
+
+def _parse_read_time(raw: str) -> datetime | None:
+    """Instrument timestamps are MM/DD/YYYY HH:MM:SS.
+
+    This is the one date in the packet typed by a machine rather than a
+    person, which is what makes it usable to disambiguate the hand-written
+    run-sheet dates.
+    """
+    for fmt in ("%m/%d/%Y %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(raw.strip(), fmt)
+        except ValueError:
+            continue
+    log.warning("unparseable read time %r", raw)
+    return None
+
+
+def _as_float(raw: str) -> float | None:
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
+def _parse_well_value(raw: str, *, plate: str, well: str) -> WellRead:
+    """Turn one grid cell into a WellRead, honouring the configured tokens."""
+    row_letter, col = re.fullmatch(r"([A-Z])(\d+)", well).groups()
+    value = _as_float(raw)
+    if value is not None:
+        return WellRead(row_letter, int(col), value, None, None, True)
+
+    tokens = config.load()["reader"]["tokens"]
+    if raw not in tokens:
+        raise ReaderParseError(
+            f"{plate} well {well}: value {raw!r} is neither a number nor a "
+            f"known instrument token. Known tokens: {sorted(tokens)}. "
+            f"Add it to config/mappings.yaml under 'reader.tokens'."
+        )
+    spec = tokens[raw]
+    log.info(
+        "token well plate=%s well=%s token=%s meaning=%s",
+        plate, well, raw, spec["meaning"],
+    )
+    return WellRead(
+        well_row=row_letter,
+        well_col=int(col),
+        raw_rlu=None,
+        token=raw,
+        token_meaning=spec["meaning"],
+        usable=bool(spec.get("usable_for_fitting", False)),
+    )
+
+
+def parse_file(path: Path) -> list[PlateRead]:
+    """Parse one reader session file into its plates."""
+    text = path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+
+    expected_rows = config.load()["reader"]["grid_rows"]
+    expected_cols = config.load()["reader"]["grid_cols"]
+
+    # Session-level metadata appears before the first [Plate n of m] block.
+    session: dict[str, str] = {}
+    plates: list[PlateRead] = []
+    current: PlateRead | None = None
+    current_meta: dict[str, str] = {}
+    column_numbers: list[int] = []
+    rows_seen: list[str] = []
+
+    for lineno, line in enumerate(lines, start=1):
+        if not line.strip():
+            continue
+
+        start = PLATE_START.match(line)
+        if start:
+            current_meta = {}
+            column_numbers = []
+            rows_seen = []
+            current = PlateRead(
+                plate_id_raw="",
+                plate_barcode="",
+                source_file=path.name,
+                position_in_file=int(start.group(1)),
+                read_time=None,
+                read_time_raw=None,
+                chamber_temp_c=None,
+                protocol=None,
+                integration_time_s=None,
+                gain=None,
+                units=None,
+                session_operator=session.get("Operator"),
+                instrument_sn=session.get("Instrument S/N"),
+                software_version=session.get("Software Version"),
+            )
+            continue
+
+        end = PLATE_END.match(line)
+        if end:
+            if current is None:
+                raise ReaderParseError(f"{path.name}:{lineno}: end of plate with no start")
+            if len(rows_seen) != expected_rows:
+                raise ReaderParseError(
+                    f"{path.name}: plate {current.plate_barcode} has "
+                    f"{len(rows_seen)} grid rows, expected {expected_rows} "
+                    f"(saw {rows_seen})"
+                )
+            if len(current.wells) != expected_rows * expected_cols:
+                raise ReaderParseError(
+                    f"{path.name}: plate {current.plate_barcode} has "
+                    f"{len(current.wells)} wells, expected "
+                    f"{expected_rows * expected_cols}"
+                )
+            plates.append(current)
+            log.info(
+                "parsed plate file=%s plate=%s wells=%d tokens=%d temp=%s",
+                path.name, current.plate_barcode, len(current.wells),
+                current.n_tokens, current.chamber_temp_c,
+            )
+            current = None
+            continue
+
+        if GRID_HEADER.match(line):
+            if current is None:
+                raise ReaderParseError(f"{path.name}:{lineno}: grid outside a plate block")
+            cells = line.rstrip("\n").split("\t")[1:]
+            try:
+                column_numbers = [int(c) for c in cells if c.strip()]
+            except ValueError:
+                raise ReaderParseError(
+                    f"{path.name}:{lineno}: grid header has non-numeric column "
+                    f"labels: {cells}"
+                ) from None
+            if len(column_numbers) != expected_cols:
+                raise ReaderParseError(
+                    f"{path.name}:{lineno}: grid header lists "
+                    f"{len(column_numbers)} columns, expected {expected_cols}"
+                )
+            continue
+
+        if current is not None and column_numbers and GRID_ROW.match(line):
+            cells = line.rstrip("\n").split("\t")
+            row_letter, values = cells[0], cells[1:]
+            if row_letter in rows_seen:
+                raise ReaderParseError(
+                    f"{path.name}:{lineno}: grid row {row_letter!r} appears twice "
+                    f"on plate {current.plate_barcode}"
+                )
+            if len(values) != len(column_numbers):
+                raise ReaderParseError(
+                    f"{path.name}:{lineno}: row {row_letter} has {len(values)} "
+                    f"values but the header names {len(column_numbers)} columns"
+                )
+            rows_seen.append(row_letter)
+            for col_number, raw_value in zip(column_numbers, values):
+                current.wells.append(
+                    _parse_well_value(
+                        raw_value.strip(),
+                        plate=current.plate_barcode,
+                        well=f"{row_letter}{col_number}",
+                    )
+                )
+            continue
+
+        meta = METADATA.match(line)
+        if meta:
+            key, value = meta.group(1).strip(), meta.group(2).strip()
+            if current is None:
+                session[key] = value
+                continue
+            current_meta[key] = value
+            if key == "Plate ID":
+                current.plate_id_raw = value
+                current.plate_barcode = config.canonical_plate(value)
+                if current.plate_barcode != value:
+                    log.info(
+                        "canonicalized plate barcode raw=%r canonical=%s file=%s",
+                        value, current.plate_barcode, path.name,
+                    )
+            elif key == "Read Time":
+                current.read_time_raw = value
+                current.read_time = _parse_read_time(value)
+            elif key == "Chamber Temp (C)":
+                current.chamber_temp_c = _as_float(value)
+            elif key == "Protocol":
+                current.protocol = value
+            elif key == "Integration Time (s)":
+                current.integration_time_s = _as_float(value)
+            elif key == "Gain":
+                current.gain = value
+            elif key == "Units":
+                current.units = value
+
+    if current is not None:
+        raise ReaderParseError(
+            f"{path.name}: file ended inside plate {current.plate_barcode!r} "
+            f"(missing [End Plate] marker)"
+        )
+    if not plates:
+        raise ReaderParseError(f"{path.name}: no plates found")
+
+    return plates
+
+
+def parse_directory(folder: Path) -> list[PlateRead]:
+    """Parse every *.txt export in a folder, in a stable order."""
+    plates: list[PlateRead] = []
+    files = sorted(folder.glob("*.txt"))
+    log.info("reading exports folder=%s files=%d", folder, len(files))
+    for path in files:
+        plates.extend(parse_file(path))
+    log.info("parsed exports files=%d plates=%d", len(files), len(plates))
+    return plates

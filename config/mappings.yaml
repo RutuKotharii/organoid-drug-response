@@ -1,0 +1,125 @@
+# Every lab-specific, messy-reality mapping lives here as DATA, not as code.
+#
+# Why: these values change when the lab changes, not when the logic changes.
+# Adding a newly-seen typo should be a one-line edit to this file by someone
+# who does not read Python, and must never mean editing a parser.
+#
+# Anything this file cannot map makes the pipeline fail loudly rather than
+# guess (see `on_unknown` below). That is what surfaced ORG-OV-091.
+
+on_unknown: fail # fail | warn_passthrough | warn_drop
+
+# ---------------------------------------------------------------------------
+# Identifiers. Canonical formats come from docs/data_guide.md.
+# ---------------------------------------------------------------------------
+identifiers:
+  model:
+    canonical_pattern: '^ORG-(LU|CR|PA|BR|OV)-\d{3}$'
+    # Applied in order: strip everything that is not alphanumeric, upper-case,
+    # then re-split into prefix / tissue / number and zero-pad the number.
+    digits: 3
+    tissue_codes:
+      LU: Lung
+      CR: Colorectal
+      PA: Pancreas
+      BR: Breast
+      OV: Ovary
+
+  plate:
+    canonical_pattern: '^MC384-\d{5}$'
+    prefix: MC384
+    digits: 5
+
+  layout:
+    canonical_pattern: '^LAYOUT-[A-Z]$'
+    prefix: LAYOUT
+
+# ---------------------------------------------------------------------------
+# Concentration units.
+#
+# The workbook uses FOUR spellings of micromolar, two of which differ only by
+# Unicode code point and are visually identical:
+#   'uM'  ascii
+#   'µM'  U+00B5 MICRO SIGN        (most rows)
+#   'μM'  U+03BC GREEK SMALL MU    (the olaparib row in LAYOUT-A)
+#   'nM'  nanomolar
+# A naive `unit == "µM"` test silently misses the olaparib row.
+# ---------------------------------------------------------------------------
+units:
+  canonical: uM
+  # Normalised to ascii 'u' before lookup, so both mu characters collapse.
+  micro_variants: ["µ", "μ"]
+  to_micromolar:
+    um: 1.0
+    nm: 0.001
+    mm: 1000.0
+    m: 1000000.0
+
+# ---------------------------------------------------------------------------
+# Compounds. `canonical: [aliases]`, covering both the three-letter codes used
+# in the workbook's visual plate map and every free-text spelling seen in its
+# prose tables. Lookup key = lower-cased with non-alphanumerics removed, so
+# '5-FU', '5 FU' and '5fu' all collapse to the same key.
+#
+# NOTE: abbreviations are NOT prefixes of their names ('PTX' vs 'Paclitaxel'),
+# so an explicit table is the only correct approach here.
+# ---------------------------------------------------------------------------
+compounds:
+  Trametinib:
+    - tra
+    - trametinib
+    - trametinb # misspelled in LAYOUT-A row A
+  Sotorasib: [sot, sotorasib]
+  Gemcitabine: [gem, gemcitabine] # trailing space in LAYOUT-A handled by key normalisation
+  Oxaliplatin: [oxa, oxaliplatin]
+  5-Fluorouracil:
+    - 5fu # LAYOUT-A prose and both plate maps
+    - 5fluorouracil # LAYOUT-B prose: same drug, different name
+  Paclitaxel: [ptx, paclitaxel]
+  Olaparib: [ola, olaparib]
+  Osimertinib: [osi, osimertinib] # lower-case in LAYOUT-A prose
+  Cisplatin: [cis, cisplatin]
+  SN-38: [sn38]
+  Alpelisib: [alp, alpelisib]
+  Palbociclib: [pal, palbociclib]
+  Docetaxel: [doc, docetaxel]
+
+# Non-compound well contents, kept separate so they are never fitted as drugs.
+well_types:
+  vehicle: [dmso, "dmsovehicle"]
+  positive_control: [sts, staurosporine, "staurosporinekillcontrol"]
+  media_only: [media, "mediaonlynocells"]
+
+# ---------------------------------------------------------------------------
+# Reader export quirks.
+# ---------------------------------------------------------------------------
+reader:
+  grid_rows: 16 # A-P
+  grid_cols: 24
+  # Non-numeric values the instrument writes. They mean different things and
+  # are deliberately NOT treated alike. Neither is ever coerced to zero.
+  tokens:
+    OVRFLW:
+      meaning: censored_high
+      usable_for_fitting: false
+      note: >-
+        Signal exceeded the detector range, so the true value is at least the
+        plate maximum. Informative (implies little or no killing) but not a
+        number, so it is excluded from fitting rather than guessed at.
+    "-":
+      meaning: missing
+      usable_for_fitting: false
+      note: >-
+        The instrument could not measure the well. Carries no information.
+
+# ---------------------------------------------------------------------------
+# QC. Versioned so any stored result can be traced to the rule that judged it.
+# The lab's own history: v1.2 passed at Z' >= 0.3, tightened to v1.4 at >= 0.5.
+# ---------------------------------------------------------------------------
+qc:
+  rule_version: "v1.4"
+  z_prime_min: 0.5
+  control_cv_max_pct: 20.0
+  # A row whose own vehicle wells fall below this fraction of the plate's
+  # vehicle median is a physical artifact: a drug cannot dim its own controls.
+  row_vehicle_artifact_fraction: 0.80

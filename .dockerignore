@@ -1,0 +1,22 @@
+# Keep the build context small and the image clean.
+
+.git/
+.gitignore
+
+# Mounted at run time, never baked into the image.
+data/
+outputs/
+logs/
+
+# Not needed to run anything.
+docs/
+templates/
+START_HERE.md
+*.md
+
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+.DS_Store
