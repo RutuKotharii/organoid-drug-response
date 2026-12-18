@@ -1,0 +1,9 @@
+Model ID,Tissue,Diagnosis,Date Established,Status
+ORG-LU-014,Lung,Lung adenocarcinoma (KRAS G12C),2024-05-14,Active
+ORG-LU-022,Lung,Lung adenocarcinoma (EGFR L858R),2024-09-03,Active
+ORG-CR-013,Colorectal,Colorectal adenocarcinoma,2023-11-20,Active
+ORG-CR-031,Colorectal,Colorectal adenocarcinoma (KRAS G12D),2025-01-28,Active
+ORG-PA-007,Pancreas,Pancreatic ductal adenocarcinoma,2023-06-02,Active
+ORG-PA-028,Pancreas,Pancreatic ductal adenocarcinoma,2025-07-15,Active
+ORG-BR-045,Breast,"Invasive ductal carcinoma, HR+ (PIK3CA H1047R)",2025-03-11,Active
+ORG-OV-019,Ovary,High-grade serous carcinoma (BRCA1),2024-02-26,Active

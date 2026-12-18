@@ -1,0 +1,8 @@
+date,instrument_sn,event_type,performed_by,details
+2026-01-15,LS9-00412,preventive_maintenance,Vendor (Lumitek),Annual PM. Reference plate within spec.
+2026-04-20,LS9-00412,software_update,IT,LumiScan software 2.2.4 -> 2.3.1. Export format unchanged.
+2026-06-03,LS9-00412,reference_plate_check,JK,Mean RLU 1.02x baseline. Pass.
+2026-09-22,LS9-00412,hardware_repair,Vendor (Lumitek),PMT module replaced after detector error. Post-repair reference plate mean RLU 38% below previous baseline; vendor confirms linear response and within spec. Gain table not changed.
+2026-10-01,LS9-00412,reference_plate_check,RS,"Mean RLU 0.61x old baseline, stable vs 09-22. New baseline recorded."
+2026-11-18,LS9-00412,reference_plate_check,RS,Mean RLU 0.62x old baseline. Pass.
+2026-12-01,LS9-00412,software_update,IT,Scheduled: LumiScan 2.4.0 (new export header format).

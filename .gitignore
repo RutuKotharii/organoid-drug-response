@@ -1,0 +1,26 @@
+# OS and editor files
+.DS_Store
+.idea/
+.vscode/
+
+# Rendered copies of the Markdown docs
+README.html
+README.tex
+README.log
+*.Rmd.html
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# R
+.Rhistory
+.RData
+.Rproj.user/
+
+# Secrets
+.env

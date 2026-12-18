@@ -1,0 +1,24 @@
+date,passage,event,split_ratio,days_since_last_split,seeding_cells_per_well,viability_at_harvest_pct,basal_media_lot,supplement_lot,operator,notes
+2026-02-02,3,thaw,,,,86,M-1189,B-2207,EH,Thawed from master bank vial MB-031-02 (P3)
+2026-02-13,4,split,1:4,11,,91,M-1189,B-2207,EH,
+2026-02-13,4,freeze,,,,91,M-1189,B-2207,EH,"Working bank: 8 vials P4, LN2 rack 3, box 7"
+2026-02-24,5,split,1:4,11,,92,M-1189,B-2207,EH,
+2026-03-06,6,split,1:4,10,,90,M-1189,B-2207,JK,
+2026-03-14,6,seed_plate,,,1000,89,M-1189,B-2207,JK,MC384-08812
+2026-03-17,7,split,1:4,11,,93,M-1189,B-2207,JK,
+2026-03-27,8,split,1:4,10,,91,M-1189,B-2207,EH,Pellet sent for sequencing (SEQ-031-P8)
+2026-03-28,8,seed_plate,,,1000,91,M-1189,B-2207,EH,MC384-08840
+2026-04-14,9,split,1:3,18,,90,M-1189,B-2207,EH,Moved to maintenance schedule
+2026-05-05,10,split,1:3,21,,88,M-1189,B-2207,RS,
+2026-05-29,11,split,1:3,24,,90,M-1189,B-2207,RS,
+2026-06-24,12,split,1:3,26,,87,M-1260,B-2207,RS,New basal media lot
+2026-07-22,13,split,1:3,28,,89,M-1260,B-2207,RS,
+2026-08-19,14,split,1:4,28,,92,M-1260,B-2291,RS,New supplement lot
+2026-09-14,15,split,1:4,26,,93,M-1260,B-2291,EH,
+2026-09-14,15,freeze,,,,93,M-1260,B-2291,EH,"6 vials P15, LN2 rack 2, box 4"
+2026-10-05,16,split,1:4,21,,94,M-1260,B-2291,EH,Back on active schedule for autumn screen
+2026-10-26,17,split,1:6,21,,95,M-1260,B-2291,RS,"Very dense, faster than usual"
+2026-11-02,17,seed_plate,,,2000,94,M-1260,B-2291,EH,MC384-10235 (SOP v4 density)
+2026-11-03,17,sample,,,,94,M-1260,B-2291,EH,Pellet sent for sequencing (SEQ-031-P17)
+2026-11-05,18,split,1:6,10,,95,M-1260,B-2291,RS,
+2026-11-09,18,seed_plate,,,2000,95,M-1260,B-2291,RS,MC384-10251
