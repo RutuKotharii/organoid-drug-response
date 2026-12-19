@@ -18,6 +18,8 @@ plates:
   MC384-10234:
     - action: exclude_rows
       rows: [P]
+      code: dried_row
+      verified_by: row_vehicle_depressed
       source: "bench_notes.md, Mon 11/2 - JK"
       quote: >-
         Row P of 10234 looked dry when I checked at 5pm, the plate was on the
@@ -31,6 +33,8 @@ plates:
 
   MC384-10235:
     - action: note
+      code: plate_rotated
+      verified_by: controls_inverted
       source: "bench_notes.md, Fri 11/6 - JK"
       quote: >-
         10235 went into the reader rotated (A1 at the back-right corner) -
@@ -46,6 +50,8 @@ plates:
     - action: prefer_read
       keep_read_time: "2026-11-07 10:50:14"
       supersede_read_time: "2026-11-07 10:17:05"
+      code: cold_read_superseded
+      verified_by: colder_read_is_dimmer
       source: "bench_notes.md, Sat 11/7 - RS"
       quote: >-
         Realised I put 10236 in before the 10-min room-temp equilibration, so
@@ -59,21 +65,28 @@ plates:
 
   MC384-10237:
     - action: flag
+      code: uneven_reagent_dispense
       severity: warning
+      requires_confirmation: false
+      verified_by: replicate_rows_disagree
       source: "bench_notes.md, Sat 11/7 - RS"
       quote: >-
         On 10237 the multichannel was sticking while adding CTG - some wells
         may have gotten less reagent.
       reason: >-
-        Uneven reagent delivery inflates well-to-well variance. Visible in the
-        data: rows E and F are replicates of the same compound (SN-38) yet
-        read 112,891 and 72,716, a 55% gap. No specific wells are named in the
-        note, so nothing is excluded; the plate is flagged and left to QC.
+        Uneven reagent delivery inflates well-to-well variance. The note only
+        PREDICTS a problem; QC is the independent check that decides. Rows E
+        and F are replicates of the same compound (SN-38) yet read 112,891 and
+        72,716, a 55% gap, so the replicate-agreement check fails the plate on
+        the data alone, with or without the note. No specific wells are named,
+        so nothing is excluded.
 
   MC384-10238:
     - action: correct_model
       from: ORG-OV-091
       to: ORG-OV-019
+      code: model_id_corrected
+      verified_by: model_absent_from_registry
       source: "bench_notes.md, 3 Nov - EH"
       quote: >-
         Seeded 10236 (PA-007), 10237 (BR-045) and 10238 for Raj. 10238 is the
@@ -87,18 +100,25 @@ plates:
         the top dose, which is the expected PARP-inhibitor response.
 
     - action: flag
-      severity: warning
+      code: contamination_unresolved
+      severity: blocker
+      requires_confirmation: true
       source: "bench_notes.md, Wed 11/4 - RS"
       quote: >-
         OV-019 flask looked a bit cloudy before seeding. Possible
         contamination? Sent a sample for mycoplasma testing; results pending.
       reason: >-
-        Unresolved contamination risk. Cannot be settled from the data in this
-        packet. Every result from this plate carries the caveat until the
-        mycoplasma result is available.
+        Unresolved contamination risk. NOTHING in this packet can settle it:
+        the mycoplasma result does not exist yet, and mycoplasma suppresses
+        proliferation in a way that mimics drug sensitivity, so it could bias
+        every curve on this plate in the same direction. Requires a human to
+        close out once the test returns. Every result from this plate carries
+        the caveat until then.
 
   MC384-10239:
     - action: discard_run
+      code: run_discarded
+      verified_by: no_reader_data_exists
       source: "bench_notes.md, Wed 11/4 - RS"
       quote: "10239 (PA-028) slipped off the cart during transfer. Discarded."
       reason: >-

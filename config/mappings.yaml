@@ -96,6 +96,17 @@ well_types:
 reader:
   grid_rows: 16 # A-P
   grid_cols: 24
+
+  # Orientation corrections the pipeline may apply when a plate's control
+  # wells are provably not where the layout says they are.
+  #
+  # 180 is the only rotation that preserves a 16x24 grid: 90 and 270 would
+  # transpose it to 24x16 and cannot apply to this plate format. Kept as
+  # config so the behaviour can be disabled entirely, or extended if a square
+  # plate format is ever added.
+  orientation:
+    enabled: true
+    allowed_rotations_deg: [180]
   # Non-numeric values the instrument writes. They mean different things and
   # are deliberately NOT treated alike. Neither is ever coerced to zero.
   tokens:
@@ -120,6 +131,33 @@ qc:
   rule_version: "v1.4"
   z_prime_min: 0.5
   control_cv_max_pct: 20.0
+
+  # Sanity check on the controls themselves: vehicle wells hold untreated
+  # cells and kill wells hold cells killed by staurosporine, so vehicle MUST
+  # read brighter. If it does not, the plate is mislabelled, misoriented or
+  # the controls were swapped, and no viability computed from it means
+  # anything. Checked explicitly rather than left implicit in normalization.
+  vehicle_must_exceed_kill: true
+  # How many times brighter the vehicle controls must be. Below this there is
+  # too little dynamic range for a dose response to be measurable at all.
+  min_signal_window: 3.0
+
+  # Each compound occupies a PAIR of plate rows dosed identically, so the two
+  # rows are replicates. A large systematic gap between their median
+  # viabilities means uneven dispensing, not biology. This catches the
+  # MC384-10237 sticking-multichannel problem from the data alone, with or
+  # without the bench note. Percentage points of viability.
+  replicate_row_max_gap_pct: 25.0
+
+  # Minimum usable wells per control side after exclusions. Z' is the real
+  # filter; this guards the case where so few controls survive that Z' is
+  # computed from almost nothing and means little.
+  min_control_wells_per_side: 3
+
+  # Diagnostics reported on every read. Neither fails a plate on its own:
+  # they explain WHY a plate failed, or warn on one that scraped through.
+  max_unreadable_pct: 5.0   # wells the instrument could not measure
+  max_above_100_pct: 20.0   # treatment wells reading above vehicle
   # A row whose own vehicle wells fall below this fraction of the plate's
   # vehicle median is a physical artifact: a drug cannot dim its own controls.
   row_vehicle_artifact_fraction: 0.80

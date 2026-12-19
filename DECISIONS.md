@@ -187,9 +187,45 @@ updated as the pipeline is built.
   ORG-LU-022 is an EGFR L858R line, so a strong response there is exactly what
   the biology predicts. Excluding both rows would throw away a true result;
   excluding neither would report a dried row as drug response.
-- **Where it's handled:** `pipeline/qc.py` (planned).
-- **How a scientist can see it:** excluded wells are visible on the app heatmap
-  with the exclusion reason.
+- **Three further checks, all run against the data:**
+  1. *Row P's vehicle deficit is unique to row P.* Every other row's vehicle
+     median sits between 0.93x and 1.13x the plate median; row P is at
+     **0.708x** (157,764 vs 222,903), against a 0.80 threshold
+     (`row_vehicle_artifact_fraction`). It is not a marginal call.
+  2. *The matched-dose comparison.* Rows O and P are replicate osimertinib
+     rows at identical concentrations. Row P reads lower at **all 10 of 10**
+     doses, mean **23.0 pp**, worst **42.8 pp**. Replicate rows should be
+     exchangeable; a one-sided deficit at every dose is an artifact
+     signature, not scatter. The deficit is small at the top dose (+5.1 pp,
+     where both rows are at the floor) and large at the bottom (+42.8 pp),
+     i.e. proportional signal loss — which is what fewer live cells and so
+     less ATP looks like, and what drying would produce.
+  3. *Excluding it tightens QC.* Vehicle CV falls **11.0% -> 8.2%** and Z'
+     rises **0.654 -> 0.742** when row P is dropped.
+- **The honest limit of the anchor argument.** Row P's two dried vehicle
+  wells do drag the 100% anchor down, but only from 227,480 to 222,903 —
+  a **2.0%** shift. That biases every viability on the plate upward
+  slightly, so it is a real reason to exclude; it is not on its own a
+  decisive one. The case rests on the bench note plus checks 1 and 2.
+- **This is a judgement call.** A reasonable analyst could keep-and-flag
+  instead. What tips it to exclusion is the combination: a cause recorded at
+  the bench *before* anyone looked at the numbers, a one-sided direction, and
+  contaminated anchors. Any one alone would have justified only a flag.
+- **Scope:** the exclusion is keyed to plate MC384-10234 only. Row P on other
+  plates is healthy and stays in.
+- **Where it's handled:** `config/annotations.yaml` (the claim),
+  `pipeline/verification.py::row_vehicle_depressed` (the check),
+  `pipeline/transform.py::build_plate` (applies it only if the check passes).
+- **How a scientist can see it:** the 24 wells stay in `well_reads` marked
+  excluded and never deleted, with a `corrections` row carrying the bench-note
+  quote and the measured numbers, so a reviewer can recompute with them
+  included. They are visible on the app heatmap with the exclusion reason.
+- **I initially got this wrong, twice.** The first version excluded on the
+  bench note alone. The second added the verification check but a variable
+  shadowing bug in `row_vehicle_depressed` made the well lookup always come up
+  empty, so the check silently returned `passed=False` for every plate and row
+  P was *not* excluded — the pipeline raised an `exclusion_unverified` flag
+  instead. The flag is what caught it.
 
 ### D11: Plate MC384-10239 was never read
 
@@ -245,6 +281,41 @@ updated as the pipeline is built.
   stored with each layout and shown alongside results.
 - **I initially got this wrong:** my first pass recorded the out-of-order rows
   as a cosmetic nuisance and missed the temporal-validity question entirely.
+
+### D14: A plate that fails QC is recorded, not deleted
+
+- **What I observed:** two reads fail the QC gate. MC384-10237 (ORG-BR-045)
+  has **Z' 0.193** and vehicle CV 25.1%; the superseded cold read of
+  MC384-10236 has **Z' 0.184** and CV 25.8%. Both are far below the v1.4
+  threshold of 0.5.
+- **What I chose and why:** a failed plate contributes **no numbers** to any
+  curve, but it is never dropped from the database. Its wells and its
+  `plate_qc` row are kept with the FAIL verdict and the reason string, and a
+  `dose_response` row is still written for every model x compound with
+  `fit_status = 'excluded_plate_failed'` and IC50, Emax and AUC left NULL.
+  The alternative — writing no row at all — makes a **failed** assay
+  indistinguishable from one that was **never run**, which is the more
+  damaging ambiguity: a reader querying for ORG-BR-045 + trametinib would get
+  an empty result either way and could not tell whether to go and look for
+  the data or to go and re-run it.
+- **Flagged-but-passing is a different case.** MC384-10238 carries an
+  unresolved contamination flag but passes QC (Z' 0.812), so it **does** feed
+  curves, with `contamination_unresolved` carried on every one of its result
+  rows. Failing QC suppresses numbers; a flag travels with them.
+- **Re-screen recommendation:** **ORG-BR-045 should be re-screened against all
+  eight compounds on a fresh plate.** The failure is plate-level — a Z' of
+  0.193 means the vehicle and kill populations overlap, so nothing on that
+  plate is interpretable — and it says nothing about the model or the
+  compounds. The superseded MC384-10236 cold read needs no re-screen: the
+  same plate was re-read warm 33 minutes later and that read passes
+  (Z' 0.746), so the data already exists.
+- **Where it's handled:** `pipeline/qc.py::assess` (verdict),
+  `pipeline/fit.py` (the gate, logging event
+  `plate_failed_excluded_from_curves` with the per-curve re-screen
+  recommendation), `pipeline/database.py` (the NULL-valued rows).
+- **How a scientist can see it:** `SELECT * FROM dose_response WHERE
+  fit_status = 'excluded_plate_failed'` lists exactly what needs re-running,
+  and joins to `plate_qc` for the reason.
 
 ---
 

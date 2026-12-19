@@ -20,24 +20,12 @@ import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
 
-from pipeline import config
+from pipeline import config, verification
 from pipeline.annotations import Annotation, for_plate
 from pipeline.paths import RUN_SHEET
+from pipeline.records import Correction, Flag
 
 log = logging.getLogger(__name__)
-
-
-@dataclass
-class Correction:
-    """A change the pipeline made to incoming data, with its justification."""
-    entity: str          # e.g. 'plate_run'
-    entity_key: str      # e.g. 'MC384-10238'
-    field: str           # e.g. 'model_id'
-    old_value: str
-    new_value: str
-    reason: str
-    rule: str            # which rule fired
-    source: str          # evidence used
 
 
 @dataclass
@@ -63,7 +51,7 @@ class PlateRun:
     comments: str
     status: str                       # 'registered' | 'discarded'
     source_line: int
-    flags: list[str] = field(default_factory=list)
+    flags: list[Flag] = field(default_factory=list)
 
 
 ISO = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -129,6 +117,7 @@ def parse(path=RUN_SHEET,
           known_models: set[str],
           annotations: list[Annotation],
           read_dates: dict[str, date] | None = None,
+          plates_with_reads: set[str] | None = None,
           ) -> tuple[list[PlateRun], list[Correction]]:
     """Parse the run sheet.
 
@@ -136,6 +125,7 @@ def parse(path=RUN_SHEET,
     recorded for that plate. It is what disambiguates the slashed dates.
     """
     read_dates = read_dates or {}
+    plates_with_reads = plates_with_reads or set()
     runs: list[PlateRun] = []
     corrections: list[Correction] = []
 
@@ -169,7 +159,7 @@ def parse(path=RUN_SHEET,
                     "canonicalize_model_id", f"{path.name}:{lineno}",
                 ))
 
-            flags: list[str] = []
+            flags: list[Flag] = []
             if model_id not in known_models:
                 fixes = for_plate(annotations, barcode, "correct_model")
                 applicable = [
@@ -186,19 +176,51 @@ def parse(path=RUN_SHEET,
                     )
                 fix = applicable[0]
                 corrected = config.canonical_model(fix.payload["to"])
-                if corrected not in known_models:
+
+                # The note is a CLAIM. Verify it against the registry before
+                # acting on it: a change is applied only if the data agrees.
+                check_name = fix.payload.get("verified_by")
+                if not check_name:
                     raise ValueError(
-                        f"{path.name}:{lineno}: annotation corrects {model_id} "
-                        f"to {corrected}, which is also not in the registry"
+                        f"{path.name}:{lineno}: the annotation correcting "
+                        f"{model_id} names no verified_by check. A model ID is "
+                        f"never changed on the strength of prose alone."
                     )
+                result = verification.run_check(
+                    check_name,
+                    verification.VerificationContext(
+                        plate_barcode=barcode,
+                        known_models=known_models,
+                        model_id=model_id,
+                        payload=fix.payload,
+                    ),
+                )
+                if not result.passed:
+                    raise ValueError(
+                        f"{path.name}:{lineno}: annotation claims {model_id} "
+                        f"should be {corrected}, but the check "
+                        f"{check_name!r} does not confirm it: {result.evidence}"
+                    )
+
                 corrections.append(Correction(
-                    "plate_run", barcode, "model_id", model_id, corrected,
-                    fix.reason, "annotated_model_correction",
-                    f"{fix.source}; quote: {fix.quote}",
+                    entity="plate_run", entity_key=barcode, field="model_id",
+                    old_value=model_id, new_value=corrected,
+                    reason=fix.reason, rule="annotated_model_correction",
+                    citation=f"{fix.source} — “{fix.quote}”",
+                    verification=result.evidence, verified=True,
                 ))
                 log.warning(
-                    "corrected model plate=%s from=%s to=%s source=%r",
-                    barcode, model_id, corrected, fix.source,
+                    "corrected model id",
+                    extra={
+                        "plate": barcode,
+                        "field": "model_id",
+                        "from": model_id,
+                        "to": corrected,
+                        "rule": "annotated_model_correction",
+                        "citation": f"{fix.source} — “{fix.quote}”",
+                        "verification": result.evidence,
+                        "verified": True,
+                    },
                 )
                 model_id = corrected
 
@@ -241,18 +263,81 @@ def parse(path=RUN_SHEET,
                         "resolve_ambiguous_date", f"{path.name}:{lineno}",
                     ))
                 elif parsed.ambiguous:
-                    flags.append(f"{label}_date_ambiguous")
+                    flags.append(Flag(
+                        plate_barcode=barcode,
+                        code=f"{label}_date_ambiguous",
+                        severity="warning",
+                        message=(f"the {label} date {parsed.raw!r} could not be "
+                                 f"resolved: {parsed.basis}"),
+                        citation=f"{path.name}:{lineno}",
+                        requires_confirmation=True,
+                    ))
                     log.warning(
                         "ambiguous date plate=%s field=%s raw=%r basis=%s",
                         barcode, label, parsed.raw, parsed.basis,
                     )
 
-            # --- status ---
+            # --- status: a discarded run must really have no data ---
             status = "registered"
-            if for_plate(annotations, barcode, "discard_run"):
-                status = "discarded"
+            for annotation in for_plate(annotations, barcode, "discard_run"):
+                result = verification.run_check(
+                    annotation.payload["verified_by"],
+                    verification.VerificationContext(
+                        plate_barcode=barcode,
+                        reads_for_plate=[
+                            b for b in plates_with_reads if b == barcode
+                        ],
+                        payload=annotation.payload,
+                    ),
+                )
+                if result.passed:
+                    status = "discarded"
+                    corrections.append(Correction(
+                        entity="plate_run", entity_key=barcode, field="status",
+                        old_value="registered", new_value="discarded",
+                        reason=annotation.reason, rule="annotated_discard_run",
+                        citation=f"{annotation.source} — “{annotation.quote}”",
+                        verification=result.evidence, verified=True,
+                    ))
+                else:
+                    flags.append(Flag(
+                        plate_barcode=barcode, code="discard_claim_unverified",
+                        severity="blocker",
+                        message=("the notes say this run was discarded, but "
+                                 "reader data exists for it"),
+                        citation=f"{annotation.source} — “{annotation.quote}”",
+                        verification=result.evidence,
+                        requires_confirmation=True,
+                    ))
+                    log.error(
+                        "discard claim contradicted by the data",
+                        extra={"plate": barcode, "evidence": result.evidence},
+                    )
+
+            # --- flags: caveats that change no data ---
             for annotation in for_plate(annotations, barcode, "flag"):
-                flags.append(annotation.reason.split(".")[0])
+                flags.append(Flag(
+                    plate_barcode=barcode,
+                    code=annotation.payload.get("code", "unspecified"),
+                    severity=annotation.payload.get("severity", "warning"),
+                    message=annotation.reason,
+                    citation=f"{annotation.source} — “{annotation.quote}”",
+                    requires_confirmation=bool(
+                        annotation.payload.get("requires_confirmation", False)
+                    ),
+                ))
+                log.warning(
+                    "plate flagged",
+                    extra={
+                        "plate": barcode,
+                        "code": annotation.payload.get("code", "unspecified"),
+                        "severity": annotation.payload.get("severity", "warning"),
+                        "requires_confirmation": bool(
+                            annotation.payload.get("requires_confirmation", False)
+                        ),
+                        "citation": f"{annotation.source} — “{annotation.quote}”",
+                    },
+                )
 
             runs.append(PlateRun(
                 plate_barcode=barcode, plate_barcode_raw=raw_barcode,
