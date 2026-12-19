@@ -10,8 +10,9 @@ claims. It reported **54 findings** (17 ERROR, 24 WARN, 13 INFO). Reproduce with
 docker compose run --rm pipeline python exploration/explore_data.py
 ```
 
-Entries marked **(planned)** are decided but not yet implemented; they are
-updated as the pipeline is built.
+Every entry names the module that implements it and the table or log line a
+scientist can check it in. Entries record the mistakes too: several decisions
+here were wrong first time, and the wrong version is kept alongside the fix.
 
 ---
 
@@ -36,8 +37,8 @@ updated as the pipeline is built.
   plate would discard the only ORG-CR-031 run in the batch.
 - **Why it must be fixed:** uncorrected, every well on this plate is assigned
   the wrong compound and the wrong concentration.
-- **Where it's handled:** `pipeline/parse_reader.py` (planned), logged as a
-  correction.
+- **Where it's handled:** `pipeline/verification.py::controls_inverted` (the check),
+  `pipeline/transform.py::detect_rotation` (the 180 transform).
 - **How a scientist can see it:** a `corrections` row for the plate, plus the
   orientation flag shown on the plate's QC panel in the app.
 
@@ -55,8 +56,9 @@ updated as the pipeline is built.
   the cold read is ~39% dimmer across the whole plate — a known instrument
   artifact, not a property of the sample. Averaging a bad read with a good one
   just moves the error. Keeping both would silently double-count the plate.
-- **Where it's handled:** `pipeline/parse_reader.py` (planned); the superseded
-  read is loaded but flagged, not deleted.
+- **Where it's handled:** `pipeline/verification.py::colder_read_is_dimmer`,
+  `pipeline/transform.py::choose_reads`; the superseded read is loaded and
+  flagged, never deleted.
 - **How a scientist can see it:** both reads appear in the database with the
   cold one marked superseded and the reason recorded.
 
@@ -75,7 +77,8 @@ updated as the pipeline is built.
   BRCA1-mutant model should give to a PARP inhibitor. Digit transposition
   (019 → 091) explains the typo. Three sources concur, so the correction is
   made rather than the plate discarded.
-- **Where it's handled:** `pipeline/parse_run_sheet.py` (planned).
+- **Where it's handled:** `pipeline/parse_run_sheet.py`, gated on
+  `verification.py::model_absent_from_registry`.
 - **How a scientist can see it:** a `corrections` row recording the old value,
   the new value, and all three supporting sources.
 
@@ -93,7 +96,7 @@ updated as the pipeline is built.
   only as **month/day**; lines 4 and 7 match only as **day/month**. The two
   conventions really are mixed within one file, so assuming a single convention
   would have silently mis-dated three runs.
-- **Where it's handled:** `pipeline/parse_run_sheet.py` (planned).
+- **Where it's handled:** `pipeline/parse_run_sheet.py::_resolve_date`.
 - **How a scientist can see it:** a `corrections` row per resolved date naming
   the instrument timestamp used as the tiebreaker.
 
@@ -104,12 +107,18 @@ updated as the pipeline is built.
   `MC384-10237 ` (trailing space). Models: `org_lu_22` (underscores and
   unpadded), `ORG-CR-31` (unpadded), `ORGPA007` (no separators). Layouts: `A`,
   `Layout A`, `B`, `layout b`.
+- **Options I considered:** (a) accept the raw strings and join on them;
+  (b) a hand-written lookup of every observed spelling; (c) a rule-based
+  canonicalizer that normalises shape and refuses anything it cannot resolve.
 - **What I chose and why:** canonicalize all three to the formats in
   `docs/data_guide.md` — strip non-alphanumerics, upper-case, zero-pad the
   numeric suffix to three digits, re-insert separators. Each canonicalization
   is logged. Where the result is not in the registry the row is **not**
   silently accepted (that is what caught D3).
-- **Where it's handled:** `pipeline/identifiers.py` (planned).
+- **Where it's handled:** `pipeline/config.py` (`canonical_model`,
+  `canonical_plate`, `canonical_layout`).
+- **How a scientist can see it:** one `corrections` row per canonicalization,
+  each naming the source file and line.
 
 ### D6: Concentration units are inconsistent, including two different "micro" characters
 
@@ -119,11 +128,15 @@ updated as the pipeline is built.
   but are different code points.
 - **Why it matters:** a plain `== "µM"` comparison silently misses the olaparib
   row, which would then be dropped or mis-scaled by a factor of 1,000.
+- **Options I considered:** (a) compare unit strings directly; (b) strip
+  all non-ascii and hope; (c) map both mu code points explicitly and refuse
+  unknown units.
 - **What I chose and why:** normalize every concentration to **micromolar
   (µM)**, mapping both mu code points to ASCII `u` before comparison, and fail
   loudly on any unit the converter does not recognise rather than defaulting.
-- **Where it's handled:** `pipeline/units.py` (planned), with a test covering
-  both mu characters.
+- **Where it's handled:** `pipeline/config.py::to_micromolar`.
+- **How a scientist can see it:** `tests/test_canonicalization.py` covers both
+  mu code points and asserts an unknown unit raises.
 
 ### D7: The same compound appears under several names
 
@@ -131,12 +144,19 @@ updated as the pipeline is built.
   (trailing space), `osimertinib` (lower-case while every other entry is
   capitalized), and `5-FU` in LAYOUT-A versus `5-Fluorouracil` in LAYOUT-B for
   the same drug. Trametinib and olaparib appear in both layouts.
+- **Options I considered:** (a) fuzzy/prefix matching; (b) lower-case and
+  strip punctuation only; (c) an explicit alias table that raises on anything
+  unknown. Prefix matching fails outright here: `PTX` shares no prefix with
+  `Paclitaxel`.
 - **What I chose and why:** an explicit alias table mapping every observed
   spelling, plus the three-letter plate-map codes, onto one canonical name.
   Unknown spellings raise rather than pass through, so a new typo is caught
   instead of creating a phantom compound. Without this, `5-FU` and
   `5-Fluorouracil` become two compounds and their results never combine.
-- **Where it's handled:** `pipeline/compounds.py` (planned).
+- **Where it's handled:** `pipeline/config.py::canonical_compound`, table in
+  `config/mappings.yaml`.
+- **How a scientist can see it:** `layout_wells.compound` holds one canonical
+  name per drug; an unmapped spelling stops the run.
 
 ### D8: The two layouts run their dilution series in opposite directions
 
@@ -148,6 +168,9 @@ updated as the pipeline is built.
   while on MC384-10238 column 11 reads 40,984 against 153,534 at column 2.
   Separately, **palbociclib uses a 1:2 dilution while every other LAYOUT-B
   compound uses 1:3**.
+- **Options I considered:** (a) assume high-dose-first for both layouts;
+  (b) read the direction from each sheet's prose; (c) read it from the prose
+  AND verify against where the signal actually falls.
 - **Why it matters:** this is the most dangerous trap in the dataset. Assuming
   one direction produces curves that still look plausible but have the
   concentration axis reversed, so every LAYOUT-B IC50 would be wrong without
@@ -157,12 +180,18 @@ updated as the pipeline is built.
   from the sheet; never assume. The pipeline additionally verifies that signal
   falls at the end of the block it believes is the top dose, and flags the
   plate when it does not (this is what caught D1).
-- **Where it's handled:** `pipeline/parse_layouts.py` (planned).
+- **Where it's handled:** `pipeline/parse_layouts.py` (`_read_direction`,
+  `_parse_dilution`), cross-checked against the visual plate map.
+- **How a scientist can see it:** `layout_wells` stores the concentration per
+  well, so the direction is visible in the table itself.
 
 ### D9: The reader writes two different non-numeric tokens, meaning different things
 
 - **What I observed:** `OVRFLW` at MC384-10233 wells **F17 and F18**, and `-`
   at MC384-10238 well **K7**.
+- **Options I considered:** (a) coerce both to zero; (b) drop both wells
+  silently; (c) keep both as typed tokens with `raw_rlu` NULL and distinct
+  recorded reasons.
 - **What I chose and why:** treat them differently, because they mean different
   things. `OVRFLW` means signal exceeded the detector range, which is real
   information: the well was at least as bright as the maximum, i.e. essentially
@@ -170,8 +199,11 @@ updated as the pipeline is built.
   excluded from curve fitting, both get a `corrections` row, but the recorded
   reason differs. Neither is coerced to zero — treating an overflow as zero
   would invert its meaning entirely.
-- **Where it's handled:** `pipeline/parse_reader.py` (planned), with a parser
-  test for both tokens.
+- **Where it's handled:** `pipeline/parse_reader.py`, tokens defined in
+  `config/mappings.yaml`.
+- **How a scientist can see it:** `well_reads.token` keeps the literal token
+  and `raw_rlu` stays NULL; `tests/test_reader_parsing.py` asserts neither
+  token is ever coerced to a number.
 
 ### D10: Row P of MC384-10234 is a plate artifact; row O of the same plate is real biology
 
@@ -181,6 +213,8 @@ updated as the pipeline is built.
   its vehicle wells are normal. `bench_notes.md` (Mon 11/2, JK): *"Row P of
   10234 looked dry when I checked at 5pm, the plate was on the bottom shelf
   right next to the fan."*
+- **Options I considered:** (a) exclude the whole plate; (b) exclude rows O
+  and P together; (c) exclude row P only; (d) keep everything and flag.
 - **What I chose and why:** exclude row P, keep row O. The discriminator is
   that **a drug cannot dim the vehicle control wells**: if a row's own DMSO
   wells are depressed, the cause is physical. Row O is the osimertinib pair and
@@ -232,6 +266,9 @@ updated as the pipeline is built.
 - **What I observed:** on the run sheet with seeding date 2026-11-03, empty
   treated and read dates, comment *"dropped plate during transfer - discarded"*,
   corroborated by `bench_notes.md` (Wed 11/4, RS). No reader export exists.
+- **Options I considered:** (a) drop the row from the run sheet entirely;
+  (b) load it as a normal run with no data; (c) load it with an explicit
+  `discarded` status so "run and discarded" stays distinct from "never run".
 - **What I chose and why:** load it as a registered run with status `discarded`
   rather than dropping the row. A plate that was seeded and lost is part of the
   experimental record, and its absence from the results should be explainable
@@ -251,7 +288,9 @@ updated as the pipeline is built.
   testable, and honest about the fact that a human did the interpretation.
   Automated triage still runs, so a note nobody annotated gets surfaced rather
   than missed.
-- **Where it's handled:** `pipeline/annotations.yaml` (planned).
+- **Where it's handled:** `config/annotations.yaml` (the claims),
+  `pipeline/annotations.py` (loading and triage),
+  `pipeline/verification.py` (the checks each claim must pass).
 
 ### D13: A layout revision is only valid for plates treated after its date
 
@@ -265,6 +304,9 @@ updated as the pipeline is built.
 - **A second trap:** the rows are **not in date order** (2026-09-30 is listed
   after 2026-10-21). Code that takes the last row as the latest revision gets
   the wrong answer, so entries are sorted by date.
+- **Options I considered:** (a) ignore the change log as cosmetic; (b) take
+  the last row as current; (c) sort by effective date and validate each
+  plate's treatment date against the revision in force.
 - **What I chose and why:** parse the change log, derive each layout's current
   revision and the date it took effect, and check every plate's treatment date
   against it. All six plates in this batch were treated 2026-11-03/04, after
@@ -288,6 +330,9 @@ updated as the pipeline is built.
   has **Z' 0.193** and vehicle CV 25.1%; the superseded cold read of
   MC384-10236 has **Z' 0.184** and CV 25.8%. Both are far below the v1.4
   threshold of 0.5.
+- **Options I considered:** (a) delete the plate's rows entirely; (b) write
+  the curves anyway with a warning; (c) keep the wells and QC row, and write
+  results rows with NULL metrics and an explicit status.
 - **What I chose and why:** a failed plate contributes **no numbers** to any
   curve, but it is never dropped from the database. Its wells and its
   `plate_qc` row are kept with the FAIL verdict and the reason string, and a
@@ -328,6 +373,9 @@ updated as the pipeline is built.
   40** fitted curves, and by **11x** for ORG-LU-022 / trametinib (relative
   0.25 uM, absolute 2.82 uM, lower plateau 46.6%). The gap tracks Emax: SN-38
   (Emax 8.6%) differs by 1.14x, palbociclib (Emax 45-47%) by 6-8x.
+- **Options I considered:** (a) report the relative IC50 (the inflection
+  point); (b) report the absolute IC50; (c) report both and let the reader
+  choose.
 - **What I chose and why:** report the **absolute** IC50. In a screen whose
   purpose is choosing compounds, a drug that never kills more than half the
   cells is weak, and the relative IC50 hides exactly that by rescaling to the
@@ -359,6 +407,8 @@ updated as the pipeline is built.
 - **What I observed:** LAYOUT-B carries 32 `media_only` wells (no cells);
   LAYOUT-A has none. On the LAYOUT-B plates they read **540-802 RLU**, against
   kill controls at 2,900-5,400 and vehicle at 127,000-225,000.
+- **Options I considered:** (a) subtract the background from every well
+  before normalizing; (b) ignore the wells; (c) use them as a QC check only.
 - **Why I do NOT subtract them:** it cannot change any number. Viability is
   `(x - kill) / (vehicle - kill)`, and subtracting a constant background `b`
   from every term gives `((x-b) - (kill-b)) / ((veh-b) - (kill-b))`, which is
@@ -387,6 +437,9 @@ against the data showed one was mathematically incapable of firing and the
 other fired on the wrong plates. Thresholds have to be verified like anything
 else.
 
+- **Options I considered:** (a) keep both rules as they were; (b) retune the
+  thresholds; (c) remove them as rules, keep the numbers as diagnostics, and
+  replace them with a check that can actually fail a bad plate.
 - **Vehicle control CV > 20%: removed, provably redundant.**
   `Z' = 1 - 3(sd_v + sd_k)/(mean_v - mean_k)`. On this assay S/B is about 40,
   so the kill mean is ~2.5% of the vehicle mean and the separation is
@@ -423,6 +476,10 @@ else.
 
 Two faults in reporting fitted parameters as if they were measurements.
 
+- **Options I considered:** (a) widen the parameter bounds and hope the
+  optimiser stops pegging; (b) compare the midpoint parameter to the range but
+  special-case pinned fits; (c) stop using the parameter for the decision and
+  evaluate the curve's values at the range edges.
 - **Censoring keyed to a parameter instead of the curve.** The rule compared
   the fitted midpoint parameter against the tested range. When the optimiser
   pegged that parameter at a bound, the comparison censored curves that
@@ -467,6 +524,9 @@ Two faults in reporting fitted parameters as if they were measurements.
   wrong columns. It surfaced only because two adjacent types happened to be
   incompatible (`''` into a `DOUBLE`); had they both been numeric it would
   have loaded silently and been wrong.
+- **Options I considered:** (a) keep `SELECT *` and add a row-count check;
+  (b) assert the schema and row keys match; (c) insert by explicit column
+  name, and refuse when the two disagree.
 - **What I chose:** name every column in the insert, and compare the
   schema's columns against the row keys first, raising with the difference
   if they disagree. A mismatch is now an error that says what is wrong

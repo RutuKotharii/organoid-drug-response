@@ -164,6 +164,19 @@ numbers are still recorded as diagnostics. See **D17** in `DECISIONS.md`.
 Excluded wells stay in `well_reads` with `is_excluded` and `exclusion_reason`,
 so any result can be recomputed with them included.
 
+## Figures
+
+`docker compose run --rm --entrypoint python pipeline -m pipeline.figures`
+writes to `outputs/figures/`:
+
+| File | What it shows |
+|---|---|
+| `dose_response_selectivity.png` | Osimertinib, olaparib and sotorasib across every line tested. Points are individual wells; curves are the stored 4PL fits. The matched genotype is highlighted in each panel. |
+| `plate_qc_10234.png` | MC384-10234 as the reader saw it, with the excluded row outlined, beside the vehicle-only medians that justify the exclusion. |
+
+Both are rendered **from the database**, not from values held in code, so a
+figure cannot disagree with the table a reader queries.
+
 ## Where the reasoning is written down
 
 - `DECISIONS.md` -- every judgment call, the evidence for it, and the ones I

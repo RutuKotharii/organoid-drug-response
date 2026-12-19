@@ -15,6 +15,10 @@ duckdb==1.1.3            # data/genomics.duckdb was written by DuckDB 1.1
 # --- app ---
 streamlit==1.40.2
 plotly==5.24.1
+# Static PNG export for the report figures. Plotly drives the interactive
+# app; matplotlib renders the same results to files without needing a
+# browser engine in the container.
+matplotlib==3.9.2
 
 # --- tests ---
 pytest==8.3.4
