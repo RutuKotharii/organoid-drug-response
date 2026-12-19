@@ -220,6 +220,54 @@ CREATE TABLE audit_log (
     reason       VARCHAR NOT NULL,
     occurred_at  TIMESTAMP NOT NULL
 );
+
+-- ---------------------------------------------------------------------------
+-- Views.
+--
+-- The base tables are normalised: a compound and its concentration are facts
+-- about a LAYOUT POSITION, not about a well read, so they live once in
+-- layout_wells rather than being copied onto all 2,688 well rows. That keeps
+-- the schema free of duplicated facts, but it means the single most useful
+-- question -- "what was in this well, at what dose, and what did it read?"
+-- -- needs a three-way join.
+--
+-- This view answers it directly, so the normalised form costs the reader
+-- nothing. It is the analysis-ready, one-row-per-well-per-read table.
+-- ---------------------------------------------------------------------------
+CREATE VIEW well_results AS
+SELECT
+    w.plate_barcode,
+    w.read_time,
+    r.model_id,
+    r.layout_id,
+    w.well_row,
+    w.well_col,
+    l.well_type,
+    l.compound,
+    l.concentration_um,          -- always micromolar; see config/mappings.yaml
+    l.dose_index,
+    w.raw_rlu,
+    w.token,
+    w.viability_pct,
+    w.is_excluded,
+    w.exclusion_reason,
+    q.qc_status
+FROM well_reads w
+JOIN plate_runs r   ON r.plate_barcode = w.plate_barcode
+JOIN layout_wells l ON l.layout_id = r.layout_id
+                   AND l.well_row  = w.well_row
+                   AND l.well_col  = w.well_col
+LEFT JOIN plate_qc q ON q.plate_barcode = w.plate_barcode
+                    AND q.read_time     = w.read_time;
+
+-- Every open caveat attached to a curve, resolved back to the plate that
+-- raised it. dose_response.flags carries the codes for convenience; this is
+-- the normalised route to the full message and its evidence.
+CREATE VIEW curve_flags AS
+SELECT d.model_id, d.compound, f.plate_barcode, f.code, f.severity,
+       f.message, f.requires_confirmation
+FROM dose_response d
+JOIN flags f ON position(f.plate_barcode IN d.plate_barcodes) > 0;
 """
 
 

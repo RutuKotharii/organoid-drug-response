@@ -164,6 +164,25 @@ numbers are still recorded as diagnostics. See **D17** in `DECISIONS.md`.
 Excluded wells stay in `well_reads` with `is_excluded` and `exclusion_reason`,
 so any result can be recomputed with them included.
 
+### Two views
+
+The base tables are normalised: a compound and its concentration are facts
+about a **layout position**, not about a well read, so they are stored once
+in `layout_wells` rather than copied onto all 2,688 well rows. That avoids
+duplicated facts, but it puts a three-way join between a reader and the most
+useful question there is. Two views remove that cost:
+
+| View | Row grain | Use it for |
+|---|---|---|
+| `well_results` | one row per well per plate read | the analysis-ready table: well, compound, concentration (always µM), raw RLU, % viability, exclusion status and the plate's QC verdict, all in one place |
+| `curve_flags` | one row per curve per open flag | the full message and evidence behind the codes in `dose_response.flags` |
+
+```sql
+SELECT compound, concentration_um, raw_rlu, viability_pct
+FROM well_results
+WHERE plate_barcode = 'MC384-10234' AND NOT is_excluded;
+```
+
 ## Figures
 
 `docker compose run --rm --entrypoint python pipeline -m pipeline.figures`
