@@ -419,6 +419,60 @@ else.
 - **Both retired CVs are still computed and stored.** Once Z' has failed, they
   say which side of the assay was noisy. They are diagnostics, not rules.
 
+### D18: Censoring is decided from the curve's values, and a fitted plateau is labelled when it is extrapolation
+
+Two faults in reporting fitted parameters as if they were measurements.
+
+- **Censoring keyed to a parameter instead of the curve.** The rule compared
+  the fitted midpoint parameter against the tested range. When the optimiser
+  pegged that parameter at a bound, the comparison censored curves that
+  plainly crossed 50%: ORG-LU-014 / paclitaxel on MC384-10233 was reported as
+  `>0.1 uM` alongside its own Emax of 33.5%, which is self-contradictory.
+  The decision now evaluates the fitted curve **at the lowest and highest
+  tested dose** and asks whether 50% falls between them. A parameter can rest
+  on a bound; a value at a dose cannot lie.
+- **The invariant that makes it structural.**
+  `_assert_censoring_consistent` refuses to publish a qualifier that
+  contradicts the observed data: `>` with an Emax below 50%, or `<` with a
+  dose observed above 50%. The logic is written so neither can arise; the
+  assert turns that into a checked property, so a later change to the rule
+  cannot quietly reintroduce the contradiction. Tested in
+  `tests/test_censoring.py`, including a synthetic pegged-parameter curve
+  that reproduces the original failure.
+- **Hill bound tightened from 10 to 5, which is not the fix.**
+  ORG-CR-031 / osimertinib pegged at 10; after tightening it pegs at 5. A
+  bound cannot stop an unidentified fit, it only moves it. What matters is
+  **reporting** it: any parameter resting on a bound now raises
+  `fit_parameter_pinned_at_bound` and is named in `fit_note`, because the
+  number it reports is the limit, not an estimate.
+- **A fitted plateau that the data never reached is now labelled.** A 4PL
+  always returns a `bottom`. ORG-LU-014 / osimertinib fits one at 21.7% from
+  wells that never fell below 83.0%. The gap is systematic: a mean of 4.4 pp
+  on curves that crossed 50%, 15.8 pp (worst 61.2) on curves that did not.
+  `plateau_observed` is false on **10 of 40** curves, and `fit_note` says so
+  in words.
+- **I reported these wrong before fixing them.** In a results summary I
+  selected `fit_bottom_pct` and labelled the column "Emax", which understated
+  osimertinib resistance in ORG-LU-014 as 21.8% when the wells read 83.0%.
+  The conclusion held -- that line is osimertinib-resistant -- but the number
+  shown was a fitted extrapolation presented as an observation. That is
+  exactly the confusion `plateau_observed` now prevents.
+
+### D19: Database rows are inserted by column name, never positionally
+
+- **What I observed:** the loader used `INSERT INTO <table> SELECT * FROM
+  frame`, which lines the frame up with the table **by position**. Adding a
+  column to the schema and to the row builder in different places left the
+  names matching while the order did not, so values were written into the
+  wrong columns. It surfaced only because two adjacent types happened to be
+  incompatible (`''` into a `DOUBLE`); had they both been numeric it would
+  have loaded silently and been wrong.
+- **What I chose:** name every column in the insert, and compare the
+  schema's columns against the row keys first, raising with the difference
+  if they disagree. A mismatch is now an error that says what is wrong
+  instead of a corrupted table.
+- **Where it's handled:** `pipeline/database.py::load`.
+
 ---
 
 ## Design decisions

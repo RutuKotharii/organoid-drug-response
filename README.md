@@ -56,8 +56,11 @@ Every correction is stored with its citation (the quote) and its verification
 | `ic50_qualifier` | `=`, `>`, `<`, or `undetermined`. **Only `=` means `ic50_um` is a measurement.** |
 | `ic50_relative_um` | RELATIVE IC50 -- the curve's inflection point, halfway between its own plateaus. **Do not rank compounds on this.** |
 | `fit_top_pct` | Upper plateau: fitted viability at LOW dose (~100%) |
-| `fit_bottom_pct` | Lower plateau: fitted viability at HIGH dose (the fitted Emax) |
-| `hill_slope` | Curve steepness |
+| `fit_bottom_pct` | Lower plateau at HIGH dose. **Only meaningful when `plateau_observed` is true** |
+| `plateau_observed` | Did the wells actually reach that plateau? **False = `fit_bottom_pct` is extrapolation** |
+| `hill_slope` | Curve steepness (bounded at 5; see `fit_note` for a pinned parameter) |
+| `outlier_wells` | Replicate wells far from their dose group -- flagged, **kept in the fit** |
+| `ic50_stability_ratio` | Fold-change in IC50 if the most deviant well were dropped. ~1.0 = robust |
 | `emax_viability_pct` | Observed median viability at the top dose |
 | `auc` | Trapezoid over log10(concentration), normalised to the tested range. 1.0 = no effect. |
 
@@ -68,6 +71,14 @@ curves, and by **11x** for ORG-LU-022 / trametinib (relative 0.25 uM, absolute
 so a compound that never kills more than half the cells gets a flattering
 number. For choosing compounds that is the wrong answer, which is why the
 absolute IC50 is the one reported. See **D15** in `DECISIONS.md`.
+
+**A fitted plateau is not always a measurement either.** A 4PL always
+returns a `bottom`, whether or not the experiment went far enough to see
+one. ORG-LU-014 / osimertinib fits a plateau of 21.7% from wells that never
+read below 83.0%. Across the screen the observed Emax sits within 4.4 pp of
+the fitted plateau on curves that crossed 50%, and 15.8 pp away (worst 61.2)
+on curves that did not. **10 of 40 curves carry `plateau_observed = false`**;
+for those, read `emax_viability_pct` (observed) and ignore `fit_bottom_pct`.
 
 **Censored rows are not measurements.** When the fitted curve does not cross
 50% inside the tested range, reporting a number would mean extrapolating past
@@ -103,11 +114,16 @@ with four good replicates genuinely carries more weight than one where three
 wells were excluded. Collapsing to a mean first would hide the spread from the
 optimiser and let one outlier move the curve as much as a whole group.
 
-There is **no statistical outlier rejection**, by choice. With 2-4 replicates
-a scale estimated from the same points is circular, and leave-one-out analysis
-shows it would not change anything: dropping each curve's most deviant well
-shifts the IC50 by a median of **1.6%**, and the only three curves that move
-more than 20% are already censored, so no reported number depends on them.
+Replicate wells far from their dose group **are flagged** (`outlier_wells`,
+24 curves) but are **never removed**. With 2-4 replicates, any rejection rule
+estimates its scale from the same handful of points it is testing, which is
+circular and discards real data.
+
+Instead the pipeline publishes how much it would have mattered.
+`ic50_stability_ratio` refits each curve without its single most deviant well:
+across the 29 curves with a measurable IC50 the median shift is **1.009x** and
+the worst is **1.050x**. No reported IC50 depends on any one well, and that is
+a stated number rather than an assurance.
 
 ## QC rules
 

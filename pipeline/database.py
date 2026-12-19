@@ -164,7 +164,11 @@ CREATE TABLE dose_response (
     -- Fitted 4PL parameters, so any curve can be redrawn without refitting.
     hill_slope         DOUBLE,              -- steepness; positive for a working drug
     fit_top_pct        DOUBLE,              -- upper plateau: viability at LOW dose
-    fit_bottom_pct     DOUBLE,              -- lower plateau: viability at HIGH dose
+    -- Lower plateau: fitted viability at HIGH dose. ONLY meaningful when
+    -- plateau_observed is true. Where it is false the wells never reached
+    -- this value and the number is extrapolation, not a measurement.
+    fit_bottom_pct     DOUBLE,
+    plateau_observed   BOOLEAN,
     worst_point_cv_pct DOUBLE,
     -- Replicate wells far from their dose group. Flagged, KEPT in the fit.
     outlier_wells      VARCHAR,
@@ -316,6 +320,7 @@ def load(*, models, runs, layouts, plates, qc_results, curves,
             "emax_viability_pct": c.emax_viability_pct, "auc": c.auc,
             "hill_slope": c.hill_slope,
             "fit_top_pct": c.fit_top, "fit_bottom_pct": c.fit_bottom,
+            "plateau_observed": c.plateau_observed,
             "worst_point_cv_pct": c.worst_point_cv_pct,
             "outlier_wells": ",".join(c.outlier_wells),
             "ic50_stability_ratio": c.ic50_stability_ratio,

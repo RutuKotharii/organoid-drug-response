@@ -76,6 +76,10 @@ from pipeline.transform import PlateData
 
 log = logging.getLogger(__name__)
 
+# How close the observed Emax must come to the fitted lower plateau before
+# that plateau counts as something the experiment actually saw.
+PLATEAU_TOLERANCE_PP = 10.0
+
 
 @dataclass
 class DosePoint:
@@ -122,6 +126,9 @@ class DoseResponse:
     # Replicate wells far from their own dose group. Flagged, KEPT in the
     # fit; see _flag_outliers for why they are not rejected.
     outlier_wells: list[str] = field(default_factory=list)
+    # True when the wells actually reached the fitted lower plateau. False
+    # means fit_bottom_pct is extrapolation, not a measurement.
+    plateau_observed: bool = False
     # Fold-change in IC50 if the single most deviant well were dropped.
     # 1.0 = no single well is carrying the result.
     ic50_stability_ratio: float | None = None
@@ -455,6 +462,27 @@ def fit_curve(model_id: str, compound: str,
     _assert_censoring_consistent(model_id, compound, qualifier, emax, lowest,
                                  highest)
 
+    # --- is the fitted lower plateau supported by data, or invented? ---
+    #
+    # A 4PL always returns a `bottom`, whether or not the experiment went far
+    # enough to see one. Where the data never approached the plateau, that
+    # number is extrapolation dressed as a measurement: ORG-LU-014 /
+    # osimertinib fits a plateau of 21.7% from wells that never read below
+    # 83.0%. Across the screen the gap averages 4.4 pp on curves that crossed
+    # 50% and 15.8 pp (worst 61.2) on curves that did not.
+    #
+    # The test is whether the OBSERVED Emax got near the fitted plateau.
+    plateau_observed = (
+        bottom is not None
+        and abs(emax - bottom) <= PLATEAU_TOLERANCE_PP)
+    if bottom is not None and not plateau_observed:
+        extra_note = (
+            f"the fitted lower plateau ({bottom:.1f}%) is EXTRAPOLATED: the "
+            f"wells never fell below {emax:.1f}%, so that plateau, and any "
+            f"Emax read from the fit rather than from the data, is not "
+            f"supported by this experiment")
+        note = f"{note}; {extra_note}" if note else extra_note
+
     # --- replicate diagnostics: flagged, never silently absorbed ---
     outliers = _flag_outliers(points, wells)
 
@@ -497,6 +525,7 @@ def fit_curve(model_id: str, compound: str,
         fit_status=fit_status, fit_note=note, qc_status=qc_status,
         worst_point_cv_pct=_worst_point_cv(points), flags=flags, points=points,
         outlier_wells=outliers, ic50_stability_ratio=stability,
+        plateau_observed=plateau_observed,
     )
 
     log.info(
@@ -517,6 +546,7 @@ def fit_curve(model_id: str, compound: str,
             "hill_slope": round(hill, 3) if hill else None,
             "worst_point_cv_pct": (round(result.worst_point_cv_pct, 1)
                                    if result.worst_point_cv_pct else None),
+            "plateau_observed": plateau_observed,
             "n_outlier_wells": len(outliers),
             "ic50_stability_ratio": (round(stability, 3) if stability else None),
             "params_at_bound": ",".join(params_at_bound),
