@@ -119,6 +119,12 @@ class DoseResponse:
     # concentration. Answers "how noisy were the replicates?", which no
     # plate-level control metric can: Z' only looks at the control columns.
     worst_point_cv_pct: float | None = None
+    # Replicate wells far from their own dose group. Flagged, KEPT in the
+    # fit; see _flag_outliers for why they are not rejected.
+    outlier_wells: list[str] = field(default_factory=list)
+    # Fold-change in IC50 if the single most deviant well were dropped.
+    # 1.0 = no single well is carrying the result.
+    ic50_stability_ratio: float | None = None
     # Open caveats carried from the contributing plates, so a flagged but
     # passing plate (e.g. the unresolved mycoplasma on MC384-10238) travels
     # with every results row rather than being left behind in another table.
@@ -186,6 +192,59 @@ def _summarise(wells) -> list[DosePoint]:
     ]
 
 
+def _flag_outliers(points: list[DosePoint], wells) -> list[str]:
+    """Name replicate wells that sit far from their own dose group.
+
+    They are NOT removed. With 2-4 replicates any rejection rule estimates
+    its scale from the same handful of points it is testing, which is
+    circular and throws away real data. Flagging says "look here" without
+    deciding; `ic50_stability_ratio` then says whether it mattered.
+    """
+    by_conc: dict[float, list] = {}
+    for w in wells:
+        if (w.well_type == "treatment" and not w.is_excluded
+                and w.viability_pct is not None and w.concentration_um):
+            by_conc.setdefault(w.concentration_um, []).append(w)
+
+    flagged = []
+    for conc, group in by_conc.items():
+        if len(group) < 3:
+            continue
+        vals = [w.viability_pct for w in group]
+        med = st.median(vals)
+        spread = st.median([abs(v - med) for v in vals])
+        if spread <= 0:
+            continue
+        for w in group:
+            if abs(w.viability_pct - med) > 5.0 * 1.4826 * spread:
+                flagged.append(f"{w.well_row}{w.well_col}")
+    return sorted(flagged)
+
+
+def _stability(observations, fitter) -> float | None:
+    """How much the IC50 moves if the single most deviant well is dropped.
+
+    Reported, not acted on. A ratio near 1.0 means no one well is carrying
+    the result; a large ratio means the curve should not be trusted even
+    though every well is legitimate.
+    """
+    if len(observations) < 6:
+        return None
+    base = fitter(observations)
+    if base is None:
+        return None
+    by_x: dict[float, list[float]] = {}
+    for x, y in observations:
+        by_x.setdefault(x, []).append(y)
+    med = {x: st.median(ys) for x, ys in by_x.items()}
+    i = max(range(len(observations)),
+            key=lambda j: abs(observations[j][1] - med[observations[j][0]]))
+    alt = fitter([o for j, o in enumerate(observations) if j != i])
+    if alt is None or base <= 0 or alt <= 0:
+        return None
+    return max(alt / base, base / alt)
+
+
 def _worst_point_cv(points: list[DosePoint]) -> float | None:
     cvs = [
         abs(p.sd_viability_pct / p.mean_viability_pct) * 100.0
@@ -220,6 +279,36 @@ def _empty(model_id: str, compound: str, plates: list[PlateData],
         ic50_relative_um=None,
         fit_status=fit_status, fit_note=note, qc_status=qc_status, flags=flags,
     )
+
+
+def _assert_censoring_consistent(model_id: str, compound: str, qualifier: str,
+                                 emax: float, lowest: float,
+                                 highest: float) -> None:
+    """A reported qualifier may never contradict the observed viabilities.
+
+    Two things cannot both be true, and a results table that claims them is
+    worse than one that admits ignorance:
+
+      * '>' says "we never got viability down to 50%". If the observed Emax
+        is below 50%, we plainly did.
+      * '<' says "we were already under 50% at the weakest dose". If any
+        dose was observed above 50%, we were not.
+
+    This is the structural guard. The censoring logic above is written so
+    that neither can occur; this makes that a checked property rather than
+    a thing that happens to hold, so a future change to the rule cannot
+    quietly reintroduce the contradiction.
+    """
+    if qualifier == ">" and emax < 50.0:
+        raise ValueError(
+            f"{model_id}/{compound}: reported IC50 as '>' (never reached 50% "
+            f"viability) while the observed Emax is {emax:.1f}% -- the data "
+            f"did reach 50%. The censoring rule and the data disagree.")
+    if qualifier == "<" and highest > 50.0:
+        raise ValueError(
+            f"{model_id}/{compound}: reported IC50 as '<' (already below 50% "
+            f"at the weakest dose) while a dose was observed at "
+            f"{highest:.1f}% viability.")
 
 
 def fit_curve(model_id: str, compound: str,
@@ -278,63 +367,124 @@ def fit_curve(model_id: str, compound: str,
     fit_status, note = "ok", ""
     top = bottom = log_midpoint = hill = None
     ic50_relative = None
+    params_at_bound: list[str] = []
     try:
         # Seed in the parameterisation's own orientation: `top` is the
         # viability at LOW dose (the highest value), `bottom` at HIGH dose.
         guess = [min(100.0, highest), max(0.0, lowest), float(np.median(xs)), 1.0]
+        # Hill is bounded at 5, not 10. A slope above ~5 on a 3-fold
+        # dilution series is steeper than the dose spacing can resolve, so a
+        # fit that wants one is describing noise. The looser bound of 10 let
+        # ORG-CR-031 / osimertinib peg exactly at it -- a degenerate fit whose
+        # shape is not identified by the data. Tightening alone does not fix
+        # that (it would simply peg at 5 instead), which is why every bound is
+        # checked below and a pinned parameter is reported.
         bounds = ([0.0, -50.0, xs.min() - 3.0, 0.1],
-                  [200.0, 100.0, xs.max() + 3.0, 10.0])
+                  [200.0, 100.0, xs.max() + 3.0, 5.0])
         popt, _ = curve_fit(four_param_logistic, xs, ys, p0=guess,
                             bounds=bounds, maxfev=20000)
         top, bottom, log_midpoint, hill = (float(v) for v in popt)
         ic50_relative = 10.0 ** log_midpoint
+        # A parameter resting on its bound means the optimiser wanted to go
+        # further and was stopped. The number it reports is the bound, not
+        # an estimate, so the curve's shape is not identified by the data.
+        names = ("fit_top_pct", "fit_bottom_pct", "log_midpoint", "hill_slope")
+        params_at_bound = sorted(
+            name for name, v, lo, hi in zip(names, popt, bounds[0], bounds[1])
+            if math.isclose(v, lo, rel_tol=1e-6, abs_tol=1e-9)
+            or math.isclose(v, hi, rel_tol=1e-6, abs_tol=1e-9))
+        if params_at_bound:
+            note = (f"fit is not fully identified: "
+                    f"{', '.join(params_at_bound)} rested on the optimiser "
+                    f"bound, so that value is the limit, not an estimate")
+            log.warning("fit parameter pinned at bound",
+                        extra={"event": "fit_parameter_pinned_at_bound",
+                               "model": model_id, "compound": compound,
+                               "params_at_bound": ",".join(params_at_bound)})
     except Exception as exc:                    # noqa: BLE001 - report, never crash
         fit_status, note = "failed", f"curve_fit did not converge: {exc}"
         log.warning("curve fit failed",
                     extra={"model": model_id, "compound": compound,
                            "error": str(exc)})
 
-    # --- Absolute IC50, reported only where the curve really crosses 50% ---
+    # --- Absolute IC50, decided from the curve's VALUES, not its parameters ---
     #
-    # The order matters. The observed-data checks come first because they
-    # are model-free: if no well ever read below 50%, no fitted curve should
-    # be allowed to claim an IC50 inside the range.
+    # The censoring decision is keyed to what the fitted curve actually does
+    # at the edges of the tested range: evaluate it at the lowest and
+    # highest tested dose and see whether 50% falls between them. It is
+    # deliberately NOT keyed to log_midpoint.
+    #
+    # That distinction is not academic. An earlier version compared the
+    # midpoint parameter against the range, and when the optimiser pegged
+    # that parameter at a bound the comparison censored a curve that plainly
+    # crossed 50%: ORG-LU-014 / paclitaxel on MC384-10233 was reported as
+    # ">0.1 uM" with an Emax of 33.5%, which is self-contradictory. A
+    # parameter can sit at a bound; the curve's value at a dose cannot lie.
     lo_conc, hi_conc = points[0].concentration_um, points[-1].concentration_um
 
-    if lowest > 50.0:
-        ic50, qualifier, fit_status = hi_conc, ">", "censored"
-        note = (f"viability never falls below 50% within the tested range "
-                f"(lowest observed {lowest:.1f}% at {hi_conc:g} uM); absolute "
-                f"IC50 censored, not extrapolated")
-    elif highest < 50.0:
-        ic50, qualifier, fit_status = lo_conc, "<", "censored"
-        note = (f"viability is already below 50% at the lowest tested "
-                f"concentration ({highest:.1f}%); absolute IC50 censored")
-    elif fit_status == "failed":
+    if fit_status == "failed":
         ic50, qualifier = None, "undetermined"
     else:
-        log_abs = _absolute_ic50(top, bottom, log_midpoint, hill)
-        if log_abs is None:
-            # The fitted curve plateaus above 50% even though some single
-            # well dipped below it. Trust the curve over the stray well.
+        v_lo = four_param_logistic(math.log10(lo_conc), top, bottom,
+                                   log_midpoint, hill)
+        v_hi = four_param_logistic(math.log10(hi_conc), top, bottom,
+                                   log_midpoint, hill)
+        if v_hi > 50.0:
+            # Still above 50% at the strongest dose tested: the curve does
+            # not cross inside the range, so there is nothing to report.
             ic50, qualifier, fit_status = hi_conc, ">", "censored"
-            note = (f"the fitted curve plateaus at {bottom:.1f}% and never "
-                    f"crosses 50%, although at least one well read below it; "
-                    f"absolute IC50 censored")
+            note = (f"the fitted curve is still at {v_hi:.1f}% viability at "
+                    f"the highest tested concentration ({hi_conc:g} uM) and "
+                    f"never crosses 50% inside the range; absolute IC50 "
+                    f"censored, not extrapolated")
+        elif v_lo < 50.0:
+            ic50, qualifier, fit_status = lo_conc, "<", "censored"
+            note = (f"the fitted curve is already at {v_lo:.1f}% viability at "
+                    f"the lowest tested concentration ({lo_conc:g} uM); "
+                    f"absolute IC50 censored, not extrapolated")
         else:
-            ic50 = 10.0 ** log_abs
-            if lo_conc <= ic50 <= hi_conc:
-                qualifier = "="
-            elif ic50 > hi_conc:
-                ic50, qualifier, fit_status = hi_conc, ">", "censored"
-                note = (f"the fitted curve crosses 50% only above the highest "
-                        f"tested concentration ({hi_conc:g} uM); absolute "
-                        f"IC50 censored rather than extrapolated")
+            # v_lo >= 50 >= v_hi, so a crossing exists inside the range.
+            log_abs = _absolute_ic50(top, bottom, log_midpoint, hill)
+            if log_abs is None:
+                ic50, qualifier, fit_status = None, "undetermined", "failed"
+                note = ("the curve brackets 50% across the tested range but "
+                        "the crossing could not be solved; no IC50 reported")
             else:
-                ic50, qualifier, fit_status = lo_conc, "<", "censored"
-                note = (f"the fitted curve crosses 50% only below the lowest "
-                        f"tested concentration ({lo_conc:g} uM); absolute "
-                        f"IC50 censored rather than extrapolated")
+                ic50, qualifier = 10.0 ** log_abs, "="
+
+    _assert_censoring_consistent(model_id, compound, qualifier, emax, lowest,
+                                 highest)
+
+    # --- replicate diagnostics: flagged, never silently absorbed ---
+    outliers = _flag_outliers(points, wells)
+
+    def _refit(obs):
+        if len(obs) < 4:
+            return None
+        axs = np.array([x for x, _ in obs], dtype=float)
+        ays = np.array([y for _, y in obs], dtype=float)
+        try:
+            pp, _ = curve_fit(
+                four_param_logistic, axs, ays,
+                p0=[min(100.0, ays.max()), max(0.0, ays.min()),
+                    float(np.median(axs)), 1.0],
+                bounds=([0.0, -50.0, axs.min() - 3.0, 0.1],
+                        [200.0, 100.0, axs.max() + 3.0, 5.0]),
+                maxfev=20000)
+            la = _absolute_ic50(*[float(v) for v in pp])
+            return 10.0 ** la if la is not None else None
+        except Exception:                       # noqa: BLE001
+            return None
+
+    stability = _stability(observations, _refit) if qualifier == "=" else None
+    if outliers:
+        log.info("replicate outliers flagged but kept in the fit",
+                 extra={"event": "replicate_outliers_flagged",
+                        "model": model_id, "compound": compound,
+                        "outlier_wells": ",".join(outliers),
+                        "n_outliers": len(outliers),
+                        "ic50_stability_ratio": (round(stability, 3)
+                                                 if stability else None)})
 
     result = DoseResponse(
         model_id=model_id, compound=compound, plate_barcodes=barcodes,
@@ -346,6 +496,7 @@ def fit_curve(model_id: str, compound: str,
         ic50_relative_um=ic50_relative,
         fit_status=fit_status, fit_note=note, qc_status=qc_status,
         worst_point_cv_pct=_worst_point_cv(points), flags=flags, points=points,
+        outlier_wells=outliers, ic50_stability_ratio=stability,
     )
 
     log.info(
@@ -366,6 +517,9 @@ def fit_curve(model_id: str, compound: str,
             "hill_slope": round(hill, 3) if hill else None,
             "worst_point_cv_pct": (round(result.worst_point_cv_pct, 1)
                                    if result.worst_point_cv_pct else None),
+            "n_outlier_wells": len(outliers),
+            "ic50_stability_ratio": (round(stability, 3) if stability else None),
+            "params_at_bound": ",".join(params_at_bound),
             "fit_status": fit_status, "fit_note": note,
             "qc_status": qc_status, "flags": flags,
         },

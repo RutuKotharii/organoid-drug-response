@@ -166,6 +166,11 @@ CREATE TABLE dose_response (
     fit_top_pct        DOUBLE,              -- upper plateau: viability at LOW dose
     fit_bottom_pct     DOUBLE,              -- lower plateau: viability at HIGH dose
     worst_point_cv_pct DOUBLE,
+    -- Replicate wells far from their dose group. Flagged, KEPT in the fit.
+    outlier_wells      VARCHAR,
+    -- Fold-change in IC50 if the most deviant well were dropped. ~1.0 means
+    -- no single well is carrying the result.
+    ic50_stability_ratio DOUBLE,
     fit_status         VARCHAR,
     fit_note           VARCHAR,
     qc_status          VARCHAR,
@@ -312,6 +317,8 @@ def load(*, models, runs, layouts, plates, qc_results, curves,
             "hill_slope": c.hill_slope,
             "fit_top_pct": c.fit_top, "fit_bottom_pct": c.fit_bottom,
             "worst_point_cv_pct": c.worst_point_cv_pct,
+            "outlier_wells": ",".join(c.outlier_wells),
+            "ic50_stability_ratio": c.ic50_stability_ratio,
             "fit_status": c.fit_status,
             "fit_note": c.fit_note, "qc_status": c.qc_status,
             "flags": ",".join(c.flags),
@@ -343,7 +350,27 @@ def load(*, models, runs, layouts, plates, qc_results, curves,
         ]:
             if rows:
                 frame = _frame(rows)                      # noqa: F841 (used by DuckDB)
-                con.execute(f"INSERT INTO {table} SELECT * FROM frame")
+                # Insert BY NAME, never positionally. `SELECT *` would line
+                # the frame up with the table by position, so adding a column
+                # to one and not the other, or adding it in a different place,
+                # silently shifts every later value into the wrong column --
+                # and only fails loudly when two adjacent types happen to be
+                # incompatible. Naming the columns turns that into an error.
+                declared = [r[0] for r in con.execute(
+                    f"SELECT column_name FROM information_schema.columns "
+                    f"WHERE table_name = '{table}' "
+                    f"ORDER BY ordinal_position").fetchall()]
+                supplied = list(frame.columns)
+                missing, extra = set(declared) - set(supplied), set(supplied) - set(declared)
+                if missing or extra:
+                    raise ValueError(
+                        f"{table}: column mismatch between the schema and the "
+                        f"rows built for it. Missing from rows: "
+                        f"{sorted(missing) or 'none'}; not in schema: "
+                        f"{sorted(extra) or 'none'}")
+                cols = ", ".join(f'"{c}"' for c in declared)
+                con.execute(
+                    f"INSERT INTO {table} ({cols}) SELECT {cols} FROM frame")
             counts[table] = len(rows)
             log.info("loaded table", extra={"table": table, "rows": len(rows)})
 
