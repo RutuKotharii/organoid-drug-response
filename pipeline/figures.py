@@ -1,5 +1,8 @@
 """Static report figures, rendered from the database rather than from memory.
 
+Written to docs/figures/ and committed: they are deliverables a reviewer
+should see without running anything, and the memo embeds one.
+
 Everything drawn here is read back out of outputs/organoid.duckdb, so a
 figure cannot disagree with the table a reader queries. Plotly drives the
 interactive app; this module writes PNGs for the report and the memo.
@@ -27,7 +30,7 @@ from pipeline import paths                 # noqa: E402
 
 log = logging.getLogger(__name__)
 
-FIGURES = paths.OUTPUTS / "figures"
+FIGURES = paths.FIGURES
 
 # Colourblind-safe (Okabe-Ito). Matched genotype gets the strong colour;
 # every other line is muted, so the comparison reads at a glance.

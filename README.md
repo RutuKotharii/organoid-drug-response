@@ -167,7 +167,8 @@ so any result can be recomputed with them included.
 ## Figures
 
 `docker compose run --rm --entrypoint python pipeline -m pipeline.figures`
-writes to `outputs/figures/`:
+writes to `docs/figures/` (committed, so they render on GitHub without
+running the pipeline):
 
 | File | What it shows |
 |---|---|

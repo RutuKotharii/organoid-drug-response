@@ -16,6 +16,10 @@ x-common: &common
     - ./data:/work/data:ro
     - ./outputs:/work/outputs
     - ./logs:/work/logs
+    # Report figures are committed deliverables, so they are written back to
+    # the repo rather than into the ignored outputs/ directory. Only this
+    # subdirectory is mounted: the packet's own docs stay out of reach.
+    - ./docs/figures:/work/docs/figures
 
 services:
   # docker compose run --rm pipeline

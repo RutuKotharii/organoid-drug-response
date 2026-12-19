@@ -23,6 +23,12 @@ OUTPUTS = ROOT / "outputs"
 CURATED_DB = OUTPUTS / "organoid.duckdb"
 SQL_OUTPUTS = OUTPUTS / "sql"
 
+# Report figures are deliverables, not build artifacts: they are committed so
+# a reviewer sees them without running the pipeline, and so the Challenge 3
+# memo can embed a path that renders on GitHub. Everything else the pipeline
+# writes (the database, the logs) stays out of version control.
+FIGURES = ROOT / "docs" / "figures"
+
 LOGS = ROOT / "logs"
 PIPELINE_LOG = LOGS / "pipeline.jsonl"
 
