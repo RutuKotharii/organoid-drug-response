@@ -317,6 +317,108 @@ updated as the pipeline is built.
   fit_status = 'excluded_plate_failed'` lists exactly what needs re-running,
   and joins to `plate_qc` for the reason.
 
+### D15: IC50 means the ABSOLUTE IC50, and it is never extrapolated
+
+- **The problem:** there are two quantities both called IC50. The **absolute**
+  IC50 is the concentration at which viability crosses 50% of vehicle. The
+  **relative** IC50 is the fitted curve's inflection point -- halfway between
+  its upper and lower plateaus, wherever those are. They coincide only when a
+  drug kills completely.
+- **What I observed:** on this screen they differ by more than 15% on **28 of
+  40** fitted curves, and by **11x** for ORG-LU-022 / trametinib (relative
+  0.25 uM, absolute 2.82 uM, lower plateau 46.6%). The gap tracks Emax: SN-38
+  (Emax 8.6%) differs by 1.14x, palbociclib (Emax 45-47%) by 6-8x.
+- **What I chose and why:** report the **absolute** IC50. In a screen whose
+  purpose is choosing compounds, a drug that never kills more than half the
+  cells is weak, and the relative IC50 hides exactly that by rescaling to the
+  drug's own plateau. The absolute number keeps potency and efficacy from
+  being silently mixed.
+- **Censoring:** the absolute IC50 is reported **only when the fitted curve
+  genuinely crosses 50% inside the tested range**. Outside it the value would
+  be extrapolation beyond the data, so the row is marked `censored` with a
+  qualifier (`>` or `<`) and `ic50_um` holds the range bound, not a number
+  anyone should use as a measurement. 11 of 48 curves are censored.
+- **What is stored alongside:** `ic50_relative_um`, `fit_top_pct` (upper
+  plateau, viability at low dose), `fit_bottom_pct` (lower plateau, at high
+  dose) and `hill_slope`, so any curve can be redrawn and any other summary
+  recomputed without refitting. They are labelled in the schema comments and
+  in the README; `ic50_relative_um` carries an explicit warning not to rank
+  compounds on it.
+- **I had this wrong, and inconsistently.** The first version reported the
+  **relative** IC50 while censoring on the **absolute** criterion -- so the
+  decision of *whether* to report a number used one definition and the number
+  reported used the other. ORG-CR-031 / trametinib came out as `>1 uM` while
+  ORG-OV-019 / palbociclib, with a near-identical plateau, came out as
+  `=0.92 uM`. Those sat in the same column and were not comparable. This bites
+  Challenge 3 directly, which is about CR-031's trametinib response.
+- **Where it's handled:** `pipeline/fit.py` (`four_param_logistic`,
+  `_absolute_ic50`), `pipeline/database.py` (`dose_response`).
+
+### D16: LAYOUT-B's cell-free wells are a QC check, not a background subtraction
+
+- **What I observed:** LAYOUT-B carries 32 `media_only` wells (no cells);
+  LAYOUT-A has none. On the LAYOUT-B plates they read **540-802 RLU**, against
+  kill controls at 2,900-5,400 and vehicle at 127,000-225,000.
+- **Why I do NOT subtract them:** it cannot change any number. Viability is
+  `(x - kill) / (vehicle - kill)`, and subtracting a constant background `b`
+  from every term gives `((x-b) - (kill-b)) / ((veh-b) - (kill-b))`, which is
+  identical. The kill wells already contain the background, so two-point
+  normalization cancels it exactly. Subtracting would look conventional and
+  change nothing.
+- **What I do instead:** use them for the one failure they can actually
+  detect. A cell-free well should sit at the detector floor; if it does not,
+  something is growing in it, reagent has carried over, or a dispense went
+  into the wrong column -- none of which normalization would reveal. The gate
+  is `media_to_kill_max_ratio: 0.5`, chosen against an observed range of
+  0.14-0.21.
+- **A useful result straight away:** MC384-10238, the plate carrying the
+  unresolved contamination flag, has cell-free wells at **800 RLU**, in line
+  with 10236 (785) and 10237 (802). Its blanks are clean, which is real
+  evidence bearing on that flag -- whatever the pending mycoplasma test shows,
+  there was no overt growth in the no-cell wells.
+- **LAYOUT-A plates store NULL** for these columns, which means "not
+  measured", not "measured and fine".
+- **Where it's handled:** `pipeline/qc.py::assess`, `config/mappings.yaml`.
+
+### D17: Two QC rules were removed because they could not do their job
+
+Both were in the original rule set and both looked reasonable. Checking them
+against the data showed one was mathematically incapable of firing and the
+other fired on the wrong plates. Thresholds have to be verified like anything
+else.
+
+- **Vehicle control CV > 20%: removed, provably redundant.**
+  `Z' = 1 - 3(sd_v + sd_k)/(mean_v - mean_k)`. On this assay S/B is about 40,
+  so the kill mean is ~2.5% of the vehicle mean and the separation is
+  essentially `mean_v`. Passing `Z' >= 0.5` therefore requires
+  `3*sd_v <= mean_v/2`, i.e. **vehicle CV <= ~16.7%**. The measured cap across
+  the seven reads is 15.1-16.1%. A 20% threshold sits above a ceiling Z' has
+  already enforced, so it could only ever restate a Z' failure in other words.
+  It never fired independently on this data, and it could not have.
+- **Kill control CV > 20%: removed**, for the opposite reason. Those wells sit
+  at the detector floor, where a large relative spread on a tiny mean is
+  expected. It was already marked "noted only", which is an admission that it
+  was not a rule.
+- **Treatment wells above 100% > 20%: removed as a rule, kept as a number.**
+  A well above 100% is just one brighter than the vehicle median, and at the
+  inert end of a dilution series roughly half are, by construction. It fired
+  on **4 of 7 reads including the two healthiest plates on the screen**
+  (Z' 0.797 and 0.812) and on **neither** of the two that actually failed. It
+  was measuring the dilution design and was anti-correlated with plate health.
+- **What replaced it:** `inert_dose_median_viability_pct`. Take the doses
+  where the drug is demonstrably inert (per-dose median viability above 80%)
+  and check that those wells -- untreated in all but name -- have a median
+  near the 100% the vehicle controls define. That is a two-sided test of the
+  anchor itself and does not move when the dilution series changes. Observed
+  **94.5-98.8% on passing reads** and **89.0% on the failed cold read**;
+  the limit is 15 points of drift.
+- **The effect on the QC table:** five passing reads now carry **no reason
+  text at all**, and the two failures carry exactly one reason each (the Z').
+  Before, four passing plates carried warnings, which is what made the output
+  look as though everything was failing.
+- **Both retired CVs are still computed and stored.** Once Z' has failed, they
+  say which side of the assay was noisy. They are diagnostics, not rules.
+
 ---
 
 ## Design decisions

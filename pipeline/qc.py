@@ -47,7 +47,17 @@ class PlateQC:
     n_excluded_wells: int
     signal_window: float | None       # vehicle mean / kill mean (S/B)
     pct_unreadable: float | None      # wells the instrument could not measure
+    # Diagnostic only, NOT a rule -- see the note in assess().
     pct_above_100: float | None       # treatment wells brighter than vehicle
+    # Median viability of wells at doses where the drug is inert. Should sit
+    # near 100%; a drift means the vehicle anchor is unrepresentative.
+    inert_dose_median_viability_pct: float | None
+    # Background (cell-free) wells. LAYOUT-B carries 32 of them; LAYOUT-A has
+    # none, so these are None on a LAYOUT-A plate -- which is "not measured",
+    # not "measured and fine".
+    media_only_median_rlu: float | None
+    media_only_n: int
+    media_to_kill_ratio: float | None
     worst_replicate_gap_pct: float | None
     worst_replicate_compound: str | None
     qc_status: str                    # PASS | FAIL | INDETERMINATE
@@ -122,12 +132,70 @@ def assess(plate: PlateData) -> PlateQC:
         reasons.append(
             f"{pct_unreadable:.1f}% of wells were unreadable, above the "
             f"{settings['max_unreadable_pct']}% limit")
-    if (pct_above_100 is not None
-            and pct_above_100 > settings.get("max_above_100_pct", 20.0)):
-        reasons.append(
-            f"{pct_above_100:.1f}% of treatment wells read above 100% viability, "
-            f"above the {settings['max_above_100_pct']}% limit; suggests the "
-            f"vehicle controls are not representative of the plate")
+    # pct_above_100 is RECORDED but is NOT a pass/fail rule.
+    #
+    # It was one, at a 20% limit, and it was wrong. A well above 100% is just
+    # a well brighter than the vehicle median; at the inert end of a dilution
+    # series roughly half of them are, by construction. The threshold fired on
+    # 4 of 7 reads here including the two healthiest plates on the screen
+    # (Z' 0.797 and 0.812) and on neither of the two that actually failed, so
+    # it was measuring the dilution design and was anti-correlated with plate
+    # health. The replacement is inert_dose_median_viability_pct below, which
+    # tests the thing this was reaching for.
+
+    # --- is the vehicle anchor representative of the plate? ---
+    #
+    # Take the doses where the drug is demonstrably doing nothing (per-dose
+    # median viability above 80%) and ask where those wells actually sit.
+    # They are untreated in all but name, so their median should land near
+    # 100%. If it does not, the vehicle wells are not speaking for the plate
+    # and every viability on it is shifted. Unlike a count of wells above
+    # 100%, this is a two-sided test of the anchor itself, and it does not
+    # move when the dilution series changes.
+    inert_median, anchor_ok = None, True
+    by_dose: dict[tuple[str, float], list[float]] = {}
+    for w in plate.wells:
+        if (w.well_type == "treatment" and not w.is_excluded
+                and w.viability_pct is not None and w.compound
+                and w.concentration_um):
+            by_dose.setdefault((w.compound, w.concentration_um), []).append(
+                w.viability_pct)
+    inert_wells = [v for vs in by_dose.values() if st.median(vs) > 80.0
+                   for v in vs]
+    if inert_wells:
+        inert_median = st.median(inert_wells)
+        drift = settings.get("inert_dose_max_drift_pp", 15.0)
+        if abs(inert_median - 100.0) > drift:
+            anchor_ok = False
+            reasons.append(
+                f"wells at inert doses have a median viability of "
+                f"{inert_median:.1f}%, {abs(inert_median - 100.0):.1f} points "
+                f"from the 100% the vehicle controls define (limit {drift}); "
+                f"the vehicle anchor does not represent this plate")
+
+    # --- background (cell-free) wells, where the layout provides them ---
+    #
+    # These cannot change any viability number: viability is
+    # (x - kill) / (vehicle - kill), and subtracting a constant background
+    # from every term cancels exactly, because the kill wells already carry
+    # it. What they CAN do is catch the failures that normalization hides --
+    # microbial growth in cell-free wells, reagent carried over between
+    # wells, or a dispense into the wrong column. A blank well should sit at
+    # the detector floor, well below even the kill controls.
+    media = [w.raw_rlu for w in plate.wells
+             if w.well_type == "media_only" and not w.is_excluded
+             and w.raw_rlu is not None]
+    media_median = st.median(media) if media else None
+    media_to_kill = (media_median / k_mean) if (media_median and k_mean) else None
+    max_ratio = settings.get("media_to_kill_max_ratio", 0.5)
+    if media_median is not None and media_to_kill is not None:
+        if media_to_kill > max_ratio:
+            reasons.append(
+                f"cell-free background wells read {media_median:,.0f} RLU, "
+                f"{media_to_kill:.2f}x the kill-control mean (limit "
+                f"{max_ratio}); a blank should sit near the detector floor, "
+                f"so this suggests contamination, reagent carryover or a "
+                f"dispense error")
 
     # --- minimum usable controls per side ---
     min_controls = settings.get("min_control_wells_per_side", 3)
@@ -192,25 +260,32 @@ def assess(plate: PlateData) -> PlateQC:
         else:
             z_prime = 1.0 - 3.0 * (v_sd + k_sd) / separation
             status = ("PASS" if (control_order_ok and replicates_ok
-                                 and enough_controls) else "FAIL")
+                                 and enough_controls and anchor_ok)
+                      else "FAIL")
             if z_prime < z_min:
                 status = "FAIL"
                 reasons.append(
                     f"Z' {z_prime:.3f} is below the {rule_version} threshold of {z_min}"
                 )
-            if v_cv is not None and v_cv > cv_max:
-                status = "FAIL"
-                reasons.append(
-                    f"vehicle control CV {v_cv:.1f}% exceeds {cv_max}%"
-                )
-            if k_cv is not None and k_cv > cv_max:
-                # The kill controls sit near the detector floor, where a high
-                # CV on a tiny mean is expected and harmless. Noted, not fatal.
-                reasons.append(
-                    f"kill control CV {k_cv:.1f}% exceeds {cv_max}% (noted only: "
-                    f"these wells sit near the detector floor, where a large "
-                    f"relative spread on a small mean is expected)"
-                )
+            # NOTE: there is deliberately no control-CV gate here.
+            #
+            # A vehicle-CV threshold cannot fail a plate that Z' has passed.
+            # Z' = 1 - 3(sd_v + sd_k)/(mean_v - mean_k), and on this assay
+            # the kill mean is ~2.5% of the vehicle mean (S/B ~ 40), so the
+            # separation is essentially mean_v. Passing Z' >= 0.5 therefore
+            # requires 3*sd_v <= mean_v/2, i.e. vehicle CV <= ~16.7%. The
+            # measured cap on these seven reads is 15.1-16.1%. Any threshold
+            # at or above that is unreachable: it would only ever restate a
+            # Z' failure in different words, which makes a QC table look
+            # thorough while adding nothing.
+            #
+            # A kill-CV gate is worse than redundant. Those wells sit at the
+            # detector floor, where a large relative spread on a tiny mean is
+            # expected and harmless -- it would fire on healthy plates.
+            #
+            # Both CVs are still COMPUTED and STORED, because they say which
+            # side of the assay is noisy once Z' has already failed. They are
+            # diagnostics, not rules.
 
     signal_window = (v_mean / k_mean) if (v_mean and k_mean) else None
 
@@ -224,6 +299,10 @@ def assess(plate: PlateData) -> PlateQC:
         signal_window=signal_window,
         pct_unreadable=pct_unreadable,
         pct_above_100=pct_above_100,
+        inert_dose_median_viability_pct=inert_median,
+        media_only_median_rlu=media_median,
+        media_only_n=len(media),
+        media_to_kill_ratio=media_to_kill,
         worst_replicate_gap_pct=worst_gap,
         worst_replicate_compound=worst_compound,
         qc_status=status, qc_reasons=reasons,
@@ -252,6 +331,12 @@ def assess(plate: PlateData) -> PlateQC:
             "pct_unreadable": round(pct_unreadable, 2),
             "pct_above_100": (round(pct_above_100, 2)
                               if pct_above_100 is not None else None),
+            "inert_dose_median_viability_pct": (
+                round(inert_median, 2) if inert_median is not None else None),
+            "media_only_median_rlu": media_median,
+            "media_only_n": len(media),
+            "media_to_kill_ratio": (round(media_to_kill, 3)
+                                    if media_to_kill is not None else None),
             "worst_replicate_gap_pct": (round(worst_gap, 1)
                                         if worst_gap is not None else None),
             "worst_replicate_compound": worst_compound,

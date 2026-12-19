@@ -130,6 +130,10 @@ reader:
 qc:
   rule_version: "v1.4"
   z_prime_min: 0.5
+  # RETIRED as a pass/fail rule; both CVs are still recorded as diagnostics.
+  # Z' >= 0.5 already implies a vehicle CV under ~16% on this assay, so this
+  # threshold could never fail a plate Z' had passed. See the note in
+  # pipeline/qc.py::assess.
   control_cv_max_pct: 20.0
 
   # Sanity check on the controls themselves: vehicle wells hold untreated
@@ -157,7 +161,23 @@ qc:
   # Diagnostics reported on every read. Neither fails a plate on its own:
   # they explain WHY a plate failed, or warn on one that scraped through.
   max_unreadable_pct: 5.0   # wells the instrument could not measure
-  max_above_100_pct: 20.0   # treatment wells reading above vehicle
+  # RETIRED as a pass/fail rule (the number is still recorded). A well above
+  # 100% is one brighter than the vehicle median, and at the inert end of a
+  # dilution series about half are. The old 20% limit fired on 4 of 7 reads
+  # including the two healthiest plates, and on neither plate that failed.
+  # inert_dose_max_drift_pp replaces it.
+  max_above_100_pct: 20.0
+  # The real anchor test: wells at doses where the drug is inert should have
+  # a median viability near the 100% the vehicle controls define. Observed
+  # 94.5-98.8% on passing reads, 89.0% on the failed cold read, so 15 points
+  # separates them without catching healthy plates.
+  inert_dose_max_drift_pp: 15.0
+  # Cell-free (media only) wells must sit near the detector floor. Expressed
+  # against the kill-control mean rather than as an absolute RLU, so it
+  # survives a change of gain or integration time. Observed on this screen:
+  # 0.15-0.21x, so 0.5 leaves generous headroom and still catches a blank
+  # well that has grown something.
+  media_to_kill_max_ratio: 0.5   # treatment wells reading above vehicle
   # A row whose own vehicle wells fall below this fraction of the plate's
   # vehicle median is a physical artifact: a drug cannot dim its own controls.
   row_vehicle_artifact_fraction: 0.80

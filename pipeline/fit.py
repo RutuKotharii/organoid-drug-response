@@ -2,7 +2,32 @@
 
 Model: 4-parameter log-logistic, fitted on log10(concentration).
 
-    viability(x) = bottom + (top - bottom) / (1 + 10 ** ((log_ic50 - x) * hill))
+    viability(x) = top + (bottom - top) / (1 + 10 ** ((log_midpoint - x) * hill))
+
+    top    = upper plateau, the fitted viability at LOW concentration (~100%)
+    bottom = lower plateau, the fitted viability at HIGH concentration (= the
+             fitted Emax; a drug that only ever kills half the cells has
+             bottom ~ 50 no matter how potent it is)
+
+TWO DIFFERENT IC50s, AND THIS PIPELINE REPORTS THE ABSOLUTE ONE.
+
+  * ABSOLUTE IC50 (`ic50_um`): the concentration at which the fitted curve
+    crosses 50% of vehicle viability. This is what the pipeline reports.
+  * RELATIVE IC50 (`ic50_relative_um`): the curve's inflection point,
+    10 ** log_midpoint -- halfway between `top` and `bottom`, wherever those
+    happen to be. Stored alongside, never reported as "the" IC50.
+
+They coincide only when a drug kills completely (bottom = 0). When it
+plateaus they diverge sharply: on this screen they differ by more than 15%
+on 28 of 40 curves, and by 11x for ORG-LU-022 / trametinib (relative
+0.25 uM vs absolute 2.82 uM, bottom ~ 47%). Reporting the relative IC50
+would make a drug that never kills more than half the cells look as potent
+as one that wipes them out, which is exactly the error that matters in a
+screen whose purpose is picking compounds.
+
+The absolute IC50 is reported ONLY when the fitted curve genuinely crosses
+50% inside the tested concentration range. Outside it the value would be an
+extrapolation beyond the data, so it is censored ('>' or '<') instead.
 
 REPLICATES ARE NOT AVERAGED BEFORE FITTING. Every usable well enters the fit
 as its own observation, so a concentration with four well-behaved replicates
@@ -72,13 +97,20 @@ class DoseResponse:
     n_wells: int                  # individual observations fitted
     min_conc_um: float | None
     max_conc_um: float | None
+    # ABSOLUTE IC50: concentration where the fitted curve crosses 50% of
+    # vehicle viability. This is the headline number.
     ic50_um: float | None
     ic50_qualifier: str           # '=' | '>' | '<' | 'undetermined'
     emax_viability_pct: float | None
     auc: float | None
-    hill_slope: float | None
-    fit_top: float | None
-    fit_bottom: float | None
+    # --- fitted 4PL parameters, kept so any curve can be redrawn or any
+    # --- other summary recomputed without refitting ---
+    hill_slope: float | None      # steepness; positive for a working drug
+    fit_top: float | None         # upper plateau, viability at LOW dose
+    fit_bottom: float | None      # lower plateau, viability at HIGH dose
+    # RELATIVE IC50: the curve's inflection point, halfway between fit_top
+    # and fit_bottom. NOT the reported IC50 -- see the module docstring.
+    ic50_relative_um: float | None
     fit_status: str               # ok | censored | failed | insufficient_points
                                   # | excluded_plate_failed
     fit_note: str
@@ -94,8 +126,34 @@ class DoseResponse:
     points: list[DosePoint] = field(default_factory=list)
 
 
-def four_param_logistic(x, bottom, top, log_ic50, hill):
-    return bottom + (top - bottom) / (1.0 + 10.0 ** ((log_ic50 - x) * hill))
+def four_param_logistic(x, top, bottom, log_midpoint, hill):
+    """4PL in the conventional orientation: `top` at low dose, `bottom` at high.
+
+    With `hill` constrained positive the curve runs from `top` at x -> -inf
+    down to `bottom` at x -> +inf, so for a drug that works `bottom < top`.
+    """
+    return top + (bottom - top) / (1.0 + 10.0 ** ((log_midpoint - x) * hill))
+
+
+def _absolute_ic50(top: float, bottom: float, log_midpoint: float,
+                   hill: float) -> float | None:
+    """Solve the fitted curve for viability == 50%, in log10(uM).
+
+    Rearranging  top + (bottom - top) / (1 + 10**((L - x)*hill)) == 50:
+
+        10 ** ((L - x) * hill) == (bottom - top) / (50 - top) - 1
+        x == L - log10(ratio) / hill
+
+    Returns None when the curve never reaches 50% -- i.e. when it plateaus
+    above it (bottom >= 50) or starts below it (top <= 50). Those are real
+    outcomes, not failures, and the caller censors them.
+    """
+    if hill == 0 or top <= 50.0 or bottom >= 50.0:
+        return None
+    ratio = (bottom - top) / (50.0 - top) - 1.0
+    if ratio <= 0:
+        return None
+    return log_midpoint - math.log10(ratio) / hill
 
 
 def _observations(wells) -> list[tuple[float, float]]:
@@ -159,6 +217,7 @@ def _empty(model_id: str, compound: str, plates: list[PlateData],
         n_points=0, n_wells=0, min_conc_um=None, max_conc_um=None,
         ic50_um=None, ic50_qualifier="undetermined", emax_viability_pct=None,
         auc=None, hill_slope=None, fit_top=None, fit_bottom=None,
+        ic50_relative_um=None,
         fit_status=fit_status, fit_note=note, qc_status=qc_status, flags=flags,
     )
 
@@ -217,38 +276,65 @@ def fit_curve(model_id: str, compound: str,
     ys = np.array([y for _, y in observations], dtype=float)
 
     fit_status, note = "ok", ""
-    bottom = top = log_ic50 = hill = None
+    top = bottom = log_midpoint = hill = None
+    ic50_relative = None
     try:
-        guess = [max(0.0, lowest), min(100.0, highest), float(np.median(xs)), 1.0]
-        bounds = ([-50.0, 0.0, xs.min() - 3.0, 0.1],
-                  [100.0, 200.0, xs.max() + 3.0, 10.0])
+        # Seed in the parameterisation's own orientation: `top` is the
+        # viability at LOW dose (the highest value), `bottom` at HIGH dose.
+        guess = [min(100.0, highest), max(0.0, lowest), float(np.median(xs)), 1.0]
+        bounds = ([0.0, -50.0, xs.min() - 3.0, 0.1],
+                  [200.0, 100.0, xs.max() + 3.0, 10.0])
         popt, _ = curve_fit(four_param_logistic, xs, ys, p0=guess,
                             bounds=bounds, maxfev=20000)
-        bottom, top, log_ic50, hill = (float(v) for v in popt)
+        top, bottom, log_midpoint, hill = (float(v) for v in popt)
+        ic50_relative = 10.0 ** log_midpoint
     except Exception as exc:                    # noqa: BLE001 - report, never crash
         fit_status, note = "failed", f"curve_fit did not converge: {exc}"
         log.warning("curve fit failed",
                     extra={"model": model_id, "compound": compound,
                            "error": str(exc)})
 
+    # --- Absolute IC50, reported only where the curve really crosses 50% ---
+    #
+    # The order matters. The observed-data checks come first because they
+    # are model-free: if no well ever read below 50%, no fitted curve should
+    # be allowed to claim an IC50 inside the range.
+    lo_conc, hi_conc = points[0].concentration_um, points[-1].concentration_um
+
     if lowest > 50.0:
-        ic50, qualifier, fit_status = points[-1].concentration_um, ">", "censored"
+        ic50, qualifier, fit_status = hi_conc, ">", "censored"
         note = (f"viability never falls below 50% within the tested range "
-                f"(lowest observed {lowest:.1f}% at "
-                f"{points[-1].concentration_um:g} uM); IC50 censored, not "
-                f"extrapolated")
+                f"(lowest observed {lowest:.1f}% at {hi_conc:g} uM); absolute "
+                f"IC50 censored, not extrapolated")
     elif highest < 50.0:
-        ic50, qualifier, fit_status = points[0].concentration_um, "<", "censored"
+        ic50, qualifier, fit_status = lo_conc, "<", "censored"
         note = (f"viability is already below 50% at the lowest tested "
-                f"concentration ({highest:.1f}%); IC50 censored")
+                f"concentration ({highest:.1f}%); absolute IC50 censored")
     elif fit_status == "failed":
         ic50, qualifier = None, "undetermined"
     else:
-        ic50, qualifier = 10.0 ** log_ic50, "="
-        if not (points[0].concentration_um <= ic50 <= points[-1].concentration_um):
-            ic50, qualifier, fit_status = points[-1].concentration_um, ">", "censored"
-            note = ("fitted IC50 fell outside the tested range, so it is "
-                    "reported as censored rather than extrapolated")
+        log_abs = _absolute_ic50(top, bottom, log_midpoint, hill)
+        if log_abs is None:
+            # The fitted curve plateaus above 50% even though some single
+            # well dipped below it. Trust the curve over the stray well.
+            ic50, qualifier, fit_status = hi_conc, ">", "censored"
+            note = (f"the fitted curve plateaus at {bottom:.1f}% and never "
+                    f"crosses 50%, although at least one well read below it; "
+                    f"absolute IC50 censored")
+        else:
+            ic50 = 10.0 ** log_abs
+            if lo_conc <= ic50 <= hi_conc:
+                qualifier = "="
+            elif ic50 > hi_conc:
+                ic50, qualifier, fit_status = hi_conc, ">", "censored"
+                note = (f"the fitted curve crosses 50% only above the highest "
+                        f"tested concentration ({hi_conc:g} uM); absolute "
+                        f"IC50 censored rather than extrapolated")
+            else:
+                ic50, qualifier, fit_status = lo_conc, "<", "censored"
+                note = (f"the fitted curve crosses 50% only below the lowest "
+                        f"tested concentration ({lo_conc:g} uM); absolute "
+                        f"IC50 censored rather than extrapolated")
 
     result = DoseResponse(
         model_id=model_id, compound=compound, plate_barcodes=barcodes,
@@ -257,6 +343,7 @@ def fit_curve(model_id: str, compound: str,
         max_conc_um=points[-1].concentration_um,
         ic50_um=ic50, ic50_qualifier=qualifier, emax_viability_pct=emax,
         auc=auc, hill_slope=hill, fit_top=top, fit_bottom=bottom,
+        ic50_relative_um=ic50_relative,
         fit_status=fit_status, fit_note=note, qc_status=qc_status,
         worst_point_cv_pct=_worst_point_cv(points), flags=flags, points=points,
     )
@@ -269,6 +356,11 @@ def fit_curve(model_id: str, compound: str,
             "n_points": len(points), "n_wells_fitted": len(observations),
             "ic50_um": round(ic50, 6) if ic50 else None,
             "ic50_qualifier": qualifier,
+            "ic50_definition": "absolute: fitted curve crosses 50% of vehicle",
+            "ic50_relative_um": (round(ic50_relative, 6)
+                                 if ic50_relative else None),
+            "fit_top_pct": round(top, 2) if top is not None else None,
+            "fit_bottom_pct": round(bottom, 2) if bottom is not None else None,
             "emax_viability_pct": round(emax, 2),
             "auc": round(auc, 4) if auc is not None else None,
             "hill_slope": round(hill, 3) if hill else None,

@@ -120,7 +120,15 @@ CREATE TABLE plate_qc (
     kill_cv_pct        DOUBLE,
     signal_window      DOUBLE,
     pct_unreadable     DOUBLE,
-    pct_above_100      DOUBLE,
+    pct_above_100      DOUBLE,   -- diagnostic only, not a pass/fail rule
+    -- Median viability of wells at doses where the drug is inert. Should sit
+    -- near 100%; a drift means the vehicle anchor does not represent the plate.
+    inert_dose_median_viability_pct DOUBLE,
+    -- Cell-free background wells. NULL on a LAYOUT-A plate, which has none:
+    -- that means "not measured", not "measured and clean".
+    media_only_median_rlu DOUBLE,
+    media_only_n       INTEGER,
+    media_to_kill_ratio   DOUBLE,
     worst_replicate_gap_pct DOUBLE,
     worst_replicate_compound VARCHAR,
     n_vehicle          INTEGER,
@@ -139,11 +147,24 @@ CREATE TABLE dose_response (
     n_wells            INTEGER,
     min_conc_um        DOUBLE,
     max_conc_um        DOUBLE,
+    -- ABSOLUTE IC50: the concentration at which the fitted curve crosses
+    -- 50% of vehicle viability. This is the reported IC50. It is only a
+    -- real value when ic50_qualifier = '='; otherwise it holds the range
+    -- bound that the true value lies beyond.
     ic50_um            DOUBLE,
     ic50_qualifier     VARCHAR,              -- '=' | '>' | '<' | 'undetermined'
-    emax_viability_pct DOUBLE,
+    -- RELATIVE IC50: the fitted curve's inflection point, i.e. halfway
+    -- between fit_top_pct and fit_bottom_pct. NOT comparable across drugs
+    -- with different efficacy -- a drug that plateaus at 47% viability gets
+    -- a flattering relative IC50. Kept for reference and for replotting;
+    -- do not rank compounds on it.
+    ic50_relative_um   DOUBLE,
+    emax_viability_pct DOUBLE,              -- observed median viability at top dose
     auc                DOUBLE,
-    hill_slope         DOUBLE,
+    -- Fitted 4PL parameters, so any curve can be redrawn without refitting.
+    hill_slope         DOUBLE,              -- steepness; positive for a working drug
+    fit_top_pct        DOUBLE,              -- upper plateau: viability at LOW dose
+    fit_bottom_pct     DOUBLE,              -- lower plateau: viability at HIGH dose
     worst_point_cv_pct DOUBLE,
     fit_status         VARCHAR,
     fit_note           VARCHAR,
@@ -269,6 +290,10 @@ def load(*, models, runs, layouts, plates, qc_results, curves,
             "signal_window": q.signal_window,
             "pct_unreadable": q.pct_unreadable,
             "pct_above_100": q.pct_above_100,
+            "inert_dose_median_viability_pct": q.inert_dose_median_viability_pct,
+            "media_only_median_rlu": q.media_only_median_rlu,
+            "media_only_n": q.media_only_n,
+            "media_to_kill_ratio": q.media_to_kill_ratio,
             "worst_replicate_gap_pct": q.worst_replicate_gap_pct,
             "worst_replicate_compound": q.worst_replicate_compound,
             "n_vehicle": q.n_vehicle, "n_kill": q.n_kill,
@@ -282,8 +307,10 @@ def load(*, models, runs, layouts, plates, qc_results, curves,
             "n_points": c.n_points, "n_wells": c.n_wells,
             "min_conc_um": c.min_conc_um, "max_conc_um": c.max_conc_um,
             "ic50_um": c.ic50_um, "ic50_qualifier": c.ic50_qualifier,
+            "ic50_relative_um": c.ic50_relative_um,
             "emax_viability_pct": c.emax_viability_pct, "auc": c.auc,
             "hill_slope": c.hill_slope,
+            "fit_top_pct": c.fit_top, "fit_bottom_pct": c.fit_bottom,
             "worst_point_cv_pct": c.worst_point_cv_pct,
             "fit_status": c.fit_status,
             "fit_note": c.fit_note, "qc_status": c.qc_status,
