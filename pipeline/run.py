@@ -52,6 +52,7 @@ class Artifacts:
     corrections: list = field(default_factory=list)
     flags: list = field(default_factory=list)
     replay: "ledger.Replay | None" = None
+    uploads_loaded: int = 0     # uploaded files actually read this build
 
     def curve(self, model_id: str, compound: str):
         for c in self.curves:
@@ -207,6 +208,7 @@ def build(*, extra_exclusions: list[dict] | None = None,
         active_uploads, staged_files or {},
         already_read={(r.plate_barcode, r.read_time) for r in reads})
     reads.extend(uploaded_reads)
+    out.uploads_loaded = len({r.source_file for r in uploaded_reads})
     log.info("stage complete", extra={
         "stage": "parse_reader",
         "files_in": len(list(paths.READER_EXPORTS.glob("*.txt"))),
@@ -433,7 +435,10 @@ def _main() -> int:
     # always visible that the database carries an overlay and how big it is.
     print(f"  manual edits applied    : {replay.n_applied}"
           f"  ({len(replay.registrations)} run(s) registered)")
-    print(f"  uploaded exports in use : {len(replay.uploads)}")
+    # Recorded and loaded are reported apart: an upload whose file is
+    # missing, edited or unreadable is still recorded but is not in the data.
+    print(f"  uploaded exports        : {len(replay.uploads)} recorded, "
+          f"{built.uploads_loaded} loaded")
     if replay.refused:
         print(f"  !! manual edits REFUSED : {len(replay.refused)}"
               f"  (see flags; nothing was applied silently)")

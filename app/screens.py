@@ -750,13 +750,15 @@ def _render_pending(origin: str) -> None:
     apply_col, cancel_col = st.columns(2)
     if apply_col.button("Apply and record", type="primary",
                         key=f"apply_{origin}"):
+        # Cleared first: if the rebuild below fails, the preview must not
+        # stay on screen offering an Apply that would record it a second time.
+        _drop_pending()
         if pending.get("save"):
             _save_upload(*pending["save"])
         for event in events:
             ledger.append(event)
         with st.spinner("Rebuilding the database…"):
             engine.rebuild()
-        _drop_pending()
         _bump()
         st.success("Recorded and applied. Every output now reflects it.")
         st.rerun()

@@ -25,8 +25,8 @@ SQL_OUTPUTS = OUTPUTS / "sql"
 
 # The app's append-only ledger of manual edits.
 #
-# It lives OUTSIDE the curated database on purpose. `database.load()` deletes
-# and recreates organoid.duckdb on every run, so anything kept in that file is
+# It lives OUTSIDE the curated database on purpose. `database.load()` replaces
+# organoid.duckdb with a new file on every run, so anything kept in that file is
 # destroyed by the next rebuild -- which is exactly the "hours of curation lost
 # to a routine rerun" failure the app exists to prevent. The ledger is the
 # durable record; the curated database holds a replayed MIRROR of it, rebuilt

@@ -2,7 +2,7 @@
 
 WHY A LEDGER RATHER THAN A TABLE OF CURRENT STATE
 -------------------------------------------------
-`database.load()` deletes and recreates the curated database on every run. A
+`database.load()` replaces the curated database with a new file on every run. A
 manual exclusion stored in that file would survive exactly until the next
 `docker compose run --rm pipeline` -- hours of well-curation gone to a routine
 rebuild, with no trace that it ever existed. That is the one failure an audit

@@ -677,7 +677,7 @@ Two faults in reporting fitted parameters as if they were measurements.
   (b) a `manual_exclusions` table that the app inserts into and the pipeline
   reads; (c) an append-only event log replayed into both.
 - **Why (c):** the requirement is that manual edits survive a rebuild, and
-  `database.load()` *unlinks the database file* and recreates it. Anything
+  `database.load()` *replaces the database file* with a new one. Anything
   stored only in DuckDB is destroyed by the next run — (a) and (b) both fail
   the requirement, and (a) additionally destroys the original reading.
   Replay also gives undo for free: an exclusion and its later restoration are
@@ -881,6 +881,14 @@ screen it lived on.
   listed MC384-10236's wells from both reads, the superseded one included, so
   each position appeared twice with two different viabilities. It now offers
   only the read that counts.
+- **An upload with no read time wiped the app.** An export missing its
+  `Read Time:` line was accepted, then failed the database load half-way.
+  The load deleted the old database before writing the new one, so the app
+  showed no plates, and every later rebuild failed the same way. Now the
+  upload is refused, an old one is skipped with a flag, the new database is
+  swapped in only once complete, and Apply clears its preview first so a
+  failed rebuild cannot record the edit twice.
+  `tests/test_rebuild_failures.py` covers it.
 - **A test overwrote the pipeline's log.** The new app tests configure logging
   the way the app does, which opens `logs/pipeline.jsonl` in write mode and
   would have replaced the log `test_logging_completeness` checks. The tests

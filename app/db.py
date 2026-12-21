@@ -2,7 +2,7 @@
 
 WHY CONNECTIONS ARE NEVER HELD OPEN
 -----------------------------------
-`database.load()` deletes and recreates outputs/organoid.duckdb on every
+`database.load()` replaces outputs/organoid.duckdb with a new file on every
 rebuild, and the app triggers rebuilds itself. A connection held across one
 would either block the rebuild or go stale and serve numbers that no longer
 exist. So every read opens, reads into a DataFrame, and closes.

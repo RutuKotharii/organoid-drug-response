@@ -274,3 +274,21 @@ def test_flagged_wells_render_on_every_screen(app):
         app.sidebar.radio(key="screen").set_value(screen).run()
         _no_crash(app)
     assert any(len(d.value) for d in app.dataframe)
+
+
+def test_a_failed_rebuild_cannot_be_applied_twice(app, monkeypatch):
+    """The preview used to stay on screen when the rebuild after Apply
+    failed, and a second click recorded the same edit again."""
+    def failing_rebuild():
+        raise RuntimeError("rebuild failed")
+    monkeypatch.setattr(engine, "rebuild", failing_rebuild)
+    app.selectbox(key="ex_plate").set_value(PLATE).run()
+    options = app.multiselect(key="ex_wells").options
+    app.multiselect(key="ex_wells").set_value(
+        [o for o in options if o.split()[0] == "G5"]).run()
+    app.button(key="ex_preview").click().run()
+    app.button(key="apply_ex").click().run()
+    assert app.exception                       # the failure is shown...
+    app.run()
+    assert not any(b.key == "apply_ex" for b in app.button)  # ...once
+    assert len(_ledger()) == 1

@@ -22,6 +22,7 @@ a layout correction cannot leave some wells stale. well_reads joins to it on
 from __future__ import annotations
 
 import logging
+import os
 from datetime import datetime
 
 import duckdb
@@ -218,7 +219,7 @@ CREATE TABLE flags (
 
 -- Every manual edit made in the app, mirrored from the append-only ledger at
 -- outputs/manual_entries.jsonl on each build. The LEDGER is the durable
--- record -- this file is deleted and recreated every run, so an audit trail
+-- record -- this file is replaced whole every run, so an audit trail
 -- kept only here would vanish on the next rebuild. This table exists so the
 -- history is queryable in one SELECT alongside everything else.
 --
@@ -362,16 +363,23 @@ def load(*, models, runs, layouts, plates, qc_results, curves,
     `replay` is the resolved manual-edit ledger. Its events are mirrored into
     audit_log so the audit trail is queryable here, but the ledger file itself
     is the durable record and this function must never write to or delete it:
-    this file is unlinked and recreated on every run, and the ledger is what
+    this file is replaced whole on every run, and the ledger is what
     survives that. tests/test_manual_edits.py holds that as a contract.
     """
     destination = destination or paths.CURATED_DB
     paths.ensure_output_dirs()
-    if destination.exists():
-        destination.unlink()
+    # Written to a scratch file and swapped in only once complete: if any
+    # step fails, the previous database is still there and still whole.
+    # Deleting first and writing in place once left the app with a database
+    # holding three tables and no plates after a load failed half-way.
+    final, destination = destination, destination.with_name(
+        destination.name + ".building")
+    for leftover in (destination, destination.with_name(destination.name + ".wal")):
+        leftover.unlink(missing_ok=True)
 
     now = datetime.now()
     con = duckdb.connect(str(destination))
+    complete = False
     try:
         con.execute(SCHEMA)
 
@@ -587,8 +595,13 @@ def load(*, models, runs, layouts, plates, qc_results, curves,
             con.execute(f"COMMENT ON COLUMN {target} IS '{escaped}'")
 
         con.execute("CHECKPOINT")
+        complete = True
     finally:
         con.close()
+        if not complete:
+            destination.unlink(missing_ok=True)
+    os.replace(destination, final)
+    destination = final
 
     log.info("database written",
              extra={"path": str(destination), "tables": len(counts),

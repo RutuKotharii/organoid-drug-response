@@ -189,6 +189,15 @@ def parse_text(text: str, *, name: str) -> list[PlateRead]:
         if end:
             if current is None:
                 raise ReaderParseError(f"{path.name}:{lineno}: end of plate with no start")
+            if current.read_time is None:
+                # Every downstream step keys a read on (plate, read time):
+                # superseding a re-read, the database's primary key. A plate
+                # without one cannot be placed, so it is refused here rather
+                # than failing later, half-way through writing the database.
+                raise ReaderParseError(
+                    f"{path.name}: plate {current.plate_barcode} has no "
+                    f"readable 'Read Time:' line "
+                    f"(found {current.read_time_raw!r})")
             if len(rows_seen) != expected_rows:
                 raise ReaderParseError(
                     f"{path.name}: plate {current.plate_barcode} has "
