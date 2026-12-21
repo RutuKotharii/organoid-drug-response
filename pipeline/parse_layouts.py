@@ -206,10 +206,9 @@ def _read_treatments(sheet, sections: dict[str, int]) -> list[dict]:
     for entry in treatments:
         entry["top_conc_um"] = config.to_micromolar(entry["top_conc"], entry["unit"])
         if str(entry["compound_raw"]) != entry["compound"]:
-            log.info(
-                "canonicalized compound sheet=%s raw=%r canonical=%s",
-                sheet.title, entry["compound_raw"], entry["compound"],
-            )
+            log.info("canonicalized compound", extra={
+                "sheet": sheet.title, "raw": str(entry["compound_raw"]),
+                "canonical": entry["compound"]})
     return treatments
 
 
@@ -255,10 +254,9 @@ def parse_sheet(sheet) -> Layout:
     plate_map = _read_plate_map(sheet, sections)
 
     revision = sheet.cell(2, 1).value
-    log.info(
-        "parsed layout sheet=%s layout=%s direction=%s treatments=%d rev=%r",
-        sheet.title, layout_id, direction, len(treatments), revision,
-    )
+    log.info("parsed layout sheet", extra={
+        "sheet": sheet.title, "layout": layout_id, "direction": direction,
+        "treatments": len(treatments), "revision": str(revision)})
 
     wells: dict[tuple[str, int], LayoutWell] = {}
 
@@ -378,7 +376,7 @@ def parse_change_log(sheet) -> list[LayoutRevision]:
         ))
 
     revisions.sort(key=lambda r: r.changed_on)
-    log.info("parsed change log entries=%d", len(revisions))
+    log.info("parsed change log", extra={"entries": len(revisions)})
     return revisions
 
 
@@ -388,19 +386,17 @@ def _apply_change_log(layouts: dict[str, Layout],
     for layout_id, layout in layouts.items():
         mine = [r for r in revisions if r.layout_id == layout_id]
         if not mine:
-            log.warning(
-                "layout %s has no change-log entry; cannot tell which plates "
-                "it legitimately applies to", layout_id,
-            )
+            log.warning("layout has no change-log entry; cannot tell which "
+                        "plates it legitimately applies to",
+                        extra={"layout": layout_id})
             continue
         latest = max(mine, key=lambda r: r.changed_on)
         layout.effective_from = latest.changed_on
         layout.revision_number = latest.revision_number
-        log.info(
-            "layout revision layout=%s rev=%s effective_from=%s change=%r",
-            layout_id, latest.revision_number, latest.changed_on,
-            latest.description,
-        )
+        log.info("layout revision", extra={
+            "layout": layout_id, "revision": latest.revision_number,
+            "effective_from": str(latest.changed_on),
+            "change": latest.description})
 
         # Cross-check the change log against the sheet's own header line
         # (e.g. "Rev 3 · last edited by JK 2026-10-21").
@@ -408,13 +404,12 @@ def _apply_change_log(layouts: dict[str, Layout],
         header_rev = re.search(r"Rev\s*(\d+)", header, flags=re.IGNORECASE)
         if header_rev and latest.revision_number is not None:
             if int(header_rev.group(1)) != latest.revision_number:
-                log.warning(
-                    "layout %s: sheet header says rev %s but the change log's "
-                    "latest entry is rev %s (%s) — the workbook is internally "
-                    "inconsistent",
-                    layout_id, header_rev.group(1), latest.revision_number,
-                    latest.changed_on,
-                )
+                log.warning("layout sheet header disagrees with the change "
+                            "log; the workbook is internally inconsistent",
+                            extra={"layout": layout_id,
+                                   "header_revision": header_rev.group(1),
+                                   "change_log_revision": latest.revision_number,
+                                   "changed_on": str(latest.changed_on)})
 
 
 def parse_workbook(path=PLATE_LAYOUTS) -> tuple[dict[str, Layout], list[LayoutRevision]]:
@@ -427,7 +422,7 @@ def parse_workbook(path=PLATE_LAYOUTS) -> tuple[dict[str, Layout], list[LayoutRe
             revisions = parse_change_log(workbook[name])
             continue
         if not name.upper().startswith("LAYOUT"):
-            log.info("skipping non-layout sheet sheet=%s", name)
+            log.info("skipping non-layout sheet", extra={"sheet": name})
             continue
         layout = parse_sheet(workbook[name])
         layouts[layout.layout_id] = layout
@@ -436,5 +431,10 @@ def parse_workbook(path=PLATE_LAYOUTS) -> tuple[dict[str, Layout], list[LayoutRe
         raise LayoutParseError(f"{path}: no layout sheets found")
 
     _apply_change_log(layouts, revisions)
-    log.info("parsed layouts count=%d ids=%s", len(layouts), sorted(layouts))
+    log.info("input file processed", extra={
+        "event": "input_file", "file": path.name, "kind": "plate_layouts",
+        "sheets_in": len(workbook.sheetnames), "layouts_out": len(layouts),
+        "layout_ids": sorted(layouts),
+        "layout_wells_out": sum(len(l.wells) for l in layouts.values()),
+        "change_log_entries": len(revisions)})
     return layouts, revisions

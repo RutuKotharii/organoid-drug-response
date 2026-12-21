@@ -29,8 +29,10 @@ class Model:
 
 def parse(path=MODEL_REGISTRY) -> dict[str, Model]:
     models: dict[str, Model] = {}
+    rows_in = 0
     with open(path, newline="", encoding="utf-8") as handle:
         for lineno, row in enumerate(csv.DictReader(handle), start=2):
+            rows_in += 1
             model_id = config.canonical_model(row["Model ID"])
 
             # The tissue code embedded in the ID must agree with the tissue
@@ -51,10 +53,9 @@ def parse(path=MODEL_REGISTRY) -> dict[str, Model]:
                 try:
                     established = datetime.strptime(raw_date, "%Y-%m-%d").date()
                 except ValueError:
-                    log.warning(
-                        "unparseable established date model=%s raw=%r",
-                        model_id, raw_date,
-                    )
+                    log.warning("unparseable established date", extra={
+                        "file": path.name, "line": lineno,
+                        "model": model_id, "raw": raw_date})
 
             models[model_id] = Model(
                 model_id=model_id,
@@ -64,5 +65,7 @@ def parse(path=MODEL_REGISTRY) -> dict[str, Model]:
                 status=(row.get("Status") or "").strip(),
             )
 
-    log.info("parsed model registry models=%d", len(models))
+    log.info("input file processed", extra={
+        "event": "input_file", "file": path.name, "kind": "model_registry",
+        "rows_in": rows_in, "models_out": len(models)})
     return models

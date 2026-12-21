@@ -17,6 +17,7 @@ the evidence behind it, and every caveat it cannot resolve in `flags`.
 from __future__ import annotations
 
 import datetime as _dt
+import hashlib
 import logging
 import sys
 from dataclasses import dataclass, field
@@ -93,7 +94,72 @@ def _registered_run(record: dict, line: int) -> PlateRun:
     )
 
 
+def _sha256(path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _read_uploads(active: dict[str, dict], staged: dict,
+                  already_read: set) -> tuple[list, list[Flag]]:
+    """Parse every uploaded export in force. A bad one is skipped, never fatal.
+
+    The same reasoning as a refused ledger line: one broken upload must not
+    take down every other result. Each skip becomes an open flag that needs a
+    person, so it is never silent. `staged` maps stored_as -> a file the app
+    is previewing and has not saved yet.
+    """
+    reads, flags = [], []
+    ordered = sorted(active.items(), key=lambda kv: kv[1].get("seq", 0))
+    for stored_as, event in ordered:
+        path = staged.get(stored_as) or (paths.UPLOADS / stored_as)
+        who = f"{event.get('operator', '?')}, {event.get('ts', '')}"
+        cite = f"{paths.MANUAL_LEDGER.name} seq {event.get('seq', '?')} ({who})"
+
+        def _skip(code: str, message: str, evidence: str = "") -> None:
+            flags.append(Flag(plate_barcode="-", code=code, severity="warning",
+                              message=message, citation=cite,
+                              verification=evidence,
+                              requires_confirmation=True))
+            log.error("uploaded export not loaded", extra={
+                "event": code, "file": stored_as, "detail": message})
+
+        if not path.exists():
+            _skip("upload_missing",
+                  f"uploaded export {stored_as} is recorded but its file is "
+                  f"missing, so it was not loaded")
+            continue
+        actual = _sha256(path)
+        if actual != event.get("sha256"):
+            _skip("upload_checksum_mismatch",
+                  f"uploaded export {stored_as} has changed since it was "
+                  f"uploaded, so it was not loaded",
+                  f"recorded sha256 {event.get('sha256')}, file now {actual}")
+            continue
+        try:
+            parsed = parse_reader.parse_file(path)
+        except parse_reader.ReaderParseError as exc:
+            _skip("upload_unreadable",
+                  f"uploaded export {stored_as} could not be read: {exc}")
+            continue
+
+        for read in parsed:
+            key = (read.plate_barcode, read.read_time)
+            if key in already_read:
+                _skip("upload_duplicate_read",
+                      f"{read.plate_barcode} read at {read.read_time} in "
+                      f"{stored_as} is already loaded; the copy was ignored")
+                continue
+            already_read.add(key)
+            reads.append(read)
+        log.info("uploaded export read", extra={
+            "event": "upload_read", "file": stored_as,
+            "plates": ",".join(r.plate_barcode for r in parsed),
+            "operator": event.get("operator")})
+    return reads, flags
+
+
 def build(*, extra_exclusions: list[dict] | None = None,
+          extra_upload_events: list[dict] | None = None,
+          staged_files: dict | None = None,
           apply_ledger: bool = True) -> Artifacts:
     """Run every stage except the load, and return the results in memory.
 
@@ -101,12 +167,17 @@ def build(*, extra_exclusions: list[dict] | None = None,
     passes one here to preview its effect before committing it. They are
     applied exactly like ledger edits, so the preview is computed by the same
     code that will produce the real answer, and the two cannot disagree.
+
+    `extra_upload_events` does the same for an upload or a withdrawal, and
+    `staged_files` maps an upload's stored_as to the not-yet-saved file the
+    preview should read in its place.
     """
     out = Artifacts()
 
     # ---------------- 1. parse ----------------
     models = parse_registry.parse()
     log.info("stage complete", extra={"stage": "parse_registry",
+                                      "files_in": 1,
                                       "models_out": len(models)})
 
     annotation_list = ann.load_annotations()
@@ -114,13 +185,34 @@ def build(*, extra_exclusions: list[dict] | None = None,
 
     layouts, revisions = parse_layouts.parse_workbook()
     log.info("stage complete", extra={
-        "stage": "parse_layouts", "layouts_out": len(layouts),
+        "stage": "parse_layouts", "files_in": 1, "layouts_out": len(layouts),
         "change_log_entries": len(revisions),
         "layout_wells_out": sum(len(l.wells) for l in layouts.values())})
 
     reads = parse_reader.parse_directory(paths.READER_EXPORTS)
+    packet_plates = {r.plate_barcode for r in reads}
+
+    # Exports uploaded in the app. Which ones count is a fact about the
+    # ledger, so it is read early -- the run sheet needs to know every plate
+    # that has been read, including one whose export arrived by upload.
+    active_uploads: dict[str, dict] = {}
+    if apply_ledger:
+        active_uploads = dict(ledger.replay(log_refusals=False).uploads)
+    for candidate in (extra_upload_events or []):
+        if candidate.get("event") == "withdraw_export":
+            active_uploads.pop(candidate.get("stored_as"), None)
+        elif candidate.get("event") == "upload_export":
+            active_uploads[candidate["stored_as"]] = candidate
+    uploaded_reads, upload_flags = _read_uploads(
+        active_uploads, staged_files or {},
+        already_read={(r.plate_barcode, r.read_time) for r in reads})
+    reads.extend(uploaded_reads)
     log.info("stage complete", extra={
-        "stage": "parse_reader", "plate_reads_out": len(reads),
+        "stage": "parse_reader",
+        "files_in": len(list(paths.READER_EXPORTS.glob("*.txt"))),
+        "uploads_in": len(active_uploads),
+        "plate_reads_out": len(reads),
+        "uploaded_reads": len(uploaded_reads),
         "wells_out": sum(len(r.wells) for r in reads)})
 
     read_dates: dict = {}
@@ -133,10 +225,10 @@ def build(*, extra_exclusions: list[dict] | None = None,
         read_dates=read_dates,
         plates_with_reads={r.plate_barcode for r in reads},
     )
-    flags = [f for r in runs for f in r.flags]
+    flags = [f for r in runs for f in r.flags] + upload_flags
     records.log_corrections(corrections, stage="parse_run_sheet")
     log.info("stage complete", extra={
-        "stage": "parse_run_sheet", "runs_out": len(runs),
+        "stage": "parse_run_sheet", "files_in": 1, "runs_out": len(runs),
         "corrections_out": len(corrections)})
 
     # ---------------- 1b. replay the manual-edit ledger ----------------
@@ -159,9 +251,18 @@ def build(*, extra_exclusions: list[dict] | None = None,
         if plate_key and well_key:
             if candidate.get("event") == "unexclude_well":
                 replay.exclusions.get(plate_key, {}).pop(well_key, None)
-            else:
+            elif candidate.get("event") == "exclude_well":
                 replay.exclusions.setdefault(plate_key, {})[well_key] = candidate
     out.replay = replay
+    log.info("stage complete", extra={
+        "stage": "replay_ledger",
+        "events_in": len(replay.events) + len(replay.refused),
+        "events_applied": len(replay.events),
+        "events_refused": len(replay.refused),
+        "exclusions_in_force": replay.n_applied,
+        "flags_in_force": sum(len(w) for w in replay.well_flags.values()),
+        "registrations": len(replay.registrations),
+        "uploads_in_force": len(replay.uploads)})
 
     # A refused ledger line never stops the build, but it must never pass
     # unnoticed either: it becomes an open flag requiring confirmation.
@@ -193,6 +294,25 @@ def build(*, extra_exclusions: list[dict] | None = None,
 
     # Every plate read must map to a registered run, or we do not know
     # which model it belongs to and must not guess.
+    #
+    # An UPLOADED read with no run is dropped and flagged rather than fatal.
+    # The app refuses such an upload, but a registration can stop replaying
+    # later (a model retired from the registry), and one upload must not then
+    # make the whole database unbuildable.
+    unregistered = sorted({r.plate_barcode for r in reads}
+                          - set(runs_by_plate) - packet_plates)
+    if unregistered:
+        reads = [r for r in reads if r.plate_barcode not in unregistered]
+        for barcode in unregistered:
+            flags.append(Flag(
+                plate_barcode=barcode, code="upload_unregistered_plate",
+                severity="warning",
+                message=(f"{barcode} arrived in an uploaded export but has no "
+                         f"registered run, so it was not loaded"),
+                requires_confirmation=True))
+        log.error("uploaded reads with no registered run were not loaded",
+                  extra={"plates": unregistered})
+
     orphans = sorted({r.plate_barcode for r in reads} - set(runs_by_plate))
     if orphans:
         log.error("reader data with no run-sheet row",
@@ -214,6 +334,10 @@ def build(*, extra_exclusions: list[dict] | None = None,
     n_parse_corrections = len(corrections)
     decided, dup_corrections = transform.choose_reads(reads, annotation_list)
     corrections.extend(dup_corrections)
+    log.info("stage complete", extra={
+        "stage": "resolve_reads", "plate_reads_in": len(reads),
+        "reads_counted": sum(1 for _, superseded, _ in decided if not superseded),
+        "reads_superseded": sum(1 for _, superseded, _ in decided if superseded)})
 
     # ---------------- 3. transform ----------------
     plates = []
@@ -231,7 +355,9 @@ def build(*, extra_exclusions: list[dict] | None = None,
     records.log_corrections(corrections[n_parse_corrections:],
                             stage="transform")
     log.info("stage complete", extra={
-        "stage": "transform", "plates_out": len(plates),
+        "stage": "transform", "plate_reads_in": len(decided),
+        "wells_in": sum(len(read.wells) for read, _, _ in decided),
+        "plates_out": len(plates),
         "wells_out": sum(len(p.wells) for p in plates),
         "wells_excluded": sum(1 for p in plates for w in p.wells if w.is_excluded),
         "manual_exclusions_applied": replay.n_applied,
@@ -240,14 +366,21 @@ def build(*, extra_exclusions: list[dict] | None = None,
     # ---------------- 4. QC ----------------
     qc_results = [(plate, qc.assess(plate)) for plate in plates]
     log.info("stage complete", extra={
-        "stage": "qc",
+        "stage": "qc", "plate_reads_in": len(plates),
         "plates_assessed": len(qc_results),
         "passed": sum(1 for _, q in qc_results if q.qc_status == "PASS"),
         "failed": sum(1 for _, q in qc_results if q.qc_status == "FAIL")})
 
     # ---------------- 5. fit ----------------
     curves = fit.fit_all(plates)
-    log.info("stage complete", extra={"stage": "fit", "curves_out": len(curves)})
+    counted = [p for p in plates if not p.is_superseded]
+    log.info("stage complete", extra={
+        "stage": "fit", "plate_reads_in": len(counted),
+        "treatment_wells_in": sum(
+            1 for p in counted for w in p.wells
+            if w.well_type == "treatment" and not w.is_excluded
+            and w.viability_pct is not None),
+        "curves_out": len(curves)})
 
     out.models, out.runs, out.layouts = models, runs, layouts
     out.plates, out.qc_results, out.curves = plates, qc_results, curves
@@ -257,6 +390,11 @@ def build(*, extra_exclusions: list[dict] | None = None,
 
 def main() -> int:
     logging_setup.configure(level=logging.INFO)
+    with logging_setup.run_context("pipeline"):
+        return _main()
+
+
+def _main() -> int:
     log.info("pipeline started", extra={"stage": "start"})
 
     try:
@@ -295,6 +433,7 @@ def main() -> int:
     # always visible that the database carries an overlay and how big it is.
     print(f"  manual edits applied    : {replay.n_applied}"
           f"  ({len(replay.registrations)} run(s) registered)")
+    print(f"  uploaded exports in use : {len(replay.uploads)}")
     if replay.refused:
         print(f"  !! manual edits REFUSED : {len(replay.refused)}"
               f"  (see flags; nothing was applied silently)")

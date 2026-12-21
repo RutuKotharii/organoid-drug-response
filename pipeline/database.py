@@ -230,10 +230,13 @@ CREATE TABLE audit_log (
     seq             INTEGER NOT NULL,       -- position in the ledger
     actor           VARCHAR NOT NULL,       -- initials, as signed in the app
     actor_name      VARCHAR,                -- optional fuller name
-    action          VARCHAR NOT NULL,       -- exclude_well | unexclude_well | register_run
-    target          VARCHAR NOT NULL,       -- 'MC384-10234:P13' or a barcode
+    action          VARCHAR NOT NULL,       -- exclude_well | unexclude_well | flag_well
+                                            -- | unflag_well | register_run
+                                            -- | upload_export | withdraw_export
+    target          VARCHAR NOT NULL,       -- 'MC384-10234:P13', a barcode, or an upload's stored_as
     plate_barcode   VARCHAR,                -- split out so it joins directly
-    well            VARCHAR,                -- NULL for a registration
+    well            VARCHAR,                -- NULL for a registration or an upload
+    batch_id        VARCHAR,                -- shared by wells excluded/restored in one action
     old_value       VARCHAR,
     new_value       VARCHAR,
     reason          VARCHAR NOT NULL,       -- required at entry; never blank
@@ -296,14 +299,45 @@ JOIN flags f ON position(f.plate_barcode IN d.plate_barcodes) > 0;
 CREATE VIEW manual_exclusions_current AS
 WITH ranked AS (
     SELECT plate_barcode, well, actor, actor_name, reason, occurred_at, action,
+           batch_id,
            ROW_NUMBER() OVER (PARTITION BY plate_barcode, well
                               ORDER BY seq DESC) AS recency
     FROM audit_log
-    WHERE well IS NOT NULL
+    WHERE action IN ('exclude_well', 'unexclude_well')
 )
-SELECT plate_barcode, well, actor, actor_name, reason, occurred_at
+SELECT plate_barcode, well, actor, actor_name, reason, occurred_at, batch_id
 FROM ranked
 WHERE recency = 1 AND action = 'exclude_well';
+
+-- Wells flagged by hand right now: doubted, but kept in every calculation.
+-- Ranked separately from exclusions, so flagging an excluded well can never
+-- hide its exclusion, and clearing a flag can never restore a well.
+CREATE VIEW well_flags_current AS
+WITH ranked AS (
+    SELECT plate_barcode, well, actor, actor_name, reason, occurred_at, action,
+           batch_id,
+           ROW_NUMBER() OVER (PARTITION BY plate_barcode, well
+                              ORDER BY seq DESC) AS recency
+    FROM audit_log
+    WHERE action IN ('flag_well', 'unflag_well')
+)
+SELECT plate_barcode, well, actor, actor_name, reason, occurred_at, batch_id
+FROM ranked
+WHERE recency = 1 AND action = 'flag_well';
+
+-- Uploaded reader exports in force: the latest upload/withdraw event per
+-- file, keeping only uploads. Same latest-wins rule as the view above.
+CREATE VIEW uploads_current AS
+WITH ranked AS (
+    SELECT target AS stored_as, new_value AS plates, actor, actor_name,
+           reason, occurred_at, action,
+           ROW_NUMBER() OVER (PARTITION BY target ORDER BY seq DESC) AS recency
+    FROM audit_log
+    WHERE action IN ('upload_export', 'withdraw_export')
+)
+SELECT stored_as, plates, actor, actor_name, reason, occurred_at
+FROM ranked
+WHERE recency = 1 AND action = 'upload_export';
 """
 
 
@@ -460,22 +494,38 @@ def load(*, models, runs, layouts, plates, qc_results, curves,
             plate = event.get("plate_barcode")
             well = event.get("well")
             excluding = kind == "exclude_well"
+            if kind in ("upload_export", "withdraw_export"):
+                # An upload names a file, not a plate: one export can hold
+                # several plates. The plates go in new_value as a readable
+                # list; target is the stored path, which is unique.
+                target = str(event.get("stored_as"))
+                old_value = None
+                new_value = ",".join(event.get("plates") or []) \
+                    if kind == "upload_export" else "withdrawn"
+            elif kind in ("flag_well", "unflag_well"):
+                target = f"{plate}:{well}"
+                old_value = None
+                new_value = "flagged" if kind == "flag_well" else "unflagged"
+            elif well:
+                target = f"{plate}:{well}"
+                old_value = "False" if excluding else "True"
+                new_value = "True" if excluding else "False"
+            else:
+                target, old_value, new_value = str(plate), None, "registered"
             audit_rows.append({
                 "audit_id": i, "seq": event.get("seq", i),
                 "actor": event.get("operator", "?"),
                 "actor_name": event.get("operator_name") or None,
-                "action": kind,
-                "target": f"{plate}:{well}" if well else str(plate),
+                "action": kind, "target": target,
                 "plate_barcode": plate, "well": well,
-                "old_value": ("False" if excluding else "True")
-                             if well else None,
-                "new_value": ("True" if excluding else "False")
-                             if well else "registered",
+                "batch_id": event.get("batch_id") or None,
+                "old_value": old_value, "new_value": new_value,
                 "reason": event.get("reason", ""),
                 "occurred_at": _as_timestamp(event.get("ts")),
             })
 
         counts = {}
+        offered = 0
         for table, rows in [
             ("models", model_rows), ("plate_runs", run_rows),
             ("layout_wells", layout_rows), ("plate_reads", read_rows),
@@ -483,6 +533,7 @@ def load(*, models, runs, layouts, plates, qc_results, curves,
             ("dose_response", curve_rows), ("corrections", correction_rows),
             ("flags", flag_rows), ("audit_log", audit_rows),
         ]:
+            offered += len(rows)
             if rows:
                 frame = _frame(rows)                      # noqa: F841 (used by DuckDB)
                 # Insert BY NAME, never positionally. `SELECT *` would line
@@ -542,4 +593,7 @@ def load(*, models, runs, layouts, plates, qc_results, curves,
     log.info("database written",
              extra={"path": str(destination), "tables": len(counts),
                     "total_rows": sum(counts.values())})
+    log.info("stage complete", extra={
+        "stage": "load", "rows_in": offered,
+        "rows_out": sum(counts.values()), "tables_out": len(counts)})
     return counts

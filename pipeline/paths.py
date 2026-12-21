@@ -34,6 +34,15 @@ SQL_OUTPUTS = OUTPUTS / "sql"
 # this file; tests/test_manual_edits.py enforces that as a contract.
 MANUAL_LEDGER = OUTPUTS / "manual_entries.jsonl"
 
+# Reader exports uploaded through the app. NOT data/raw/reader_exports/: data/
+# is mounted read-only and must stay byte-identical to the packet. Each file
+# is stored under the first 12 hex characters of its SHA-256
+# (uploads/<sha12>/<original name>), so re-uploading a withdrawn file, or two
+# different files with one name, can never overwrite anything. A file here is
+# read ONLY while the ledger holds an active upload_export event for it with a
+# matching checksum; a stray or edited file is ignored and flagged.
+UPLOADS = OUTPUTS / "uploads"
+
 # Report figures are deliverables, not build artifacts: they are committed so
 # a reviewer sees them without running the pipeline, and so the Challenge 3
 # memo can embed a path that renders on GitHub. Everything else the pipeline

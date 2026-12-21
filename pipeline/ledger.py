@@ -41,9 +41,18 @@ from pipeline import paths, validation
 
 log = logging.getLogger(__name__)
 
-WELL_EVENTS = ("exclude_well", "unexclude_well")
+# A flag marks a well a person doubts but is not prepared to drop. It is
+# tracked apart from exclusions and changes no number: the well stays in
+# every calculation, and the flag travels with it to the screen and the
+# audit trail.
+WELL_EVENTS = ("exclude_well", "unexclude_well", "flag_well", "unflag_well")
 RUN_EVENTS = ("register_run",)
-KNOWN_EVENTS = WELL_EVENTS + RUN_EVENTS
+# A reader export uploaded in the app, and its reversal. Withdrawing appends
+# an event and deletes nothing -- the same rule as restoring a well -- so the
+# file stays on disk and the history still shows what was uploaded and why it
+# stopped counting.
+UPLOAD_EVENTS = ("upload_export", "withdraw_export")
+KNOWN_EVENTS = WELL_EVENTS + RUN_EVENTS + UPLOAD_EVENTS
 
 # Fields every event carries, whatever its type. Attribution is not optional:
 # "who" and "why" are the whole point.
@@ -65,8 +74,12 @@ class Replay:
     events: list[dict] = field(default_factory=list)
     # plate -> well -> the exclude event currently in force.
     exclusions: dict[str, dict[str, dict]] = field(default_factory=dict)
+    # plate -> well -> the flag event currently in force.
+    well_flags: dict[str, dict[str, dict]] = field(default_factory=dict)
     # barcode -> the registration currently in force.
     registrations: dict[str, dict] = field(default_factory=dict)
+    # stored_as (path under paths.UPLOADS) -> the upload event in force.
+    uploads: dict[str, dict] = field(default_factory=dict)
     # Lines that did not survive validation. Never silently dropped: the
     # pipeline logs each at ERROR and raises a flag.
     refused: list[Refused] = field(default_factory=list)
@@ -129,7 +142,8 @@ def read_raw(*, path=None) -> list[tuple[int, str]]:
 
 
 def replay(*, path=None, known_models=None, known_layouts=None,
-           known_plates=None, existing_barcodes=None) -> Replay:
+           known_plates=None, existing_barcodes=None,
+           log_refusals: bool = True) -> Replay:
     """Resolve the ledger to current state, refusing anything that is wrong.
 
     A refused record is skipped, logged at ERROR and reported -- never applied
@@ -137,6 +151,10 @@ def replay(*, path=None, known_models=None, known_layouts=None,
     unbuildable: the curated results are what the lab runs on, and taking all
     of them down over one bad edit is the worse failure. The caller turns each
     refusal into an open flag so it cannot be overlooked.
+
+    `log_refusals=False` is for the pipeline's early pass that only needs to
+    know which uploads are active, before the reads they contain exist; the
+    full pass that follows logs every refusal exactly once.
     """
     state = Replay()
     seen_barcodes = list(existing_barcodes or [])
@@ -161,6 +179,8 @@ def replay(*, path=None, known_models=None, known_layouts=None,
         kind = record["event"]
         if kind in WELL_EVENTS:
             problem = _apply_well_event(state, record, known_plates)
+        elif kind in UPLOAD_EVENTS:
+            problem = _apply_upload_event(state, record)
         else:
             problem = _apply_run_event(state, record, known_models,
                                        known_layouts, seen_barcodes)
@@ -170,7 +190,7 @@ def replay(*, path=None, known_models=None, known_layouts=None,
 
         state.events.append(record)
 
-    for refusal in state.refused:
+    for refusal in (state.refused if log_refusals else []):
         log.error("ledger record refused", extra={
             "event": "ledger_record_refused", "line_no": refusal.line_no,
             "reason": refusal.reason, "raw": refusal.raw})
@@ -201,15 +221,45 @@ def _apply_well_event(state: Replay, record: dict,
                 f"nothing to apply to")
 
     well_id = f"{well[0]}{well[1]}"
-    current = state.exclusions.setdefault(plate, {})
-    if record["event"] == "exclude_well":
+    flagging = record["event"] in ("flag_well", "unflag_well")
+    table = state.well_flags if flagging else state.exclusions
+    current = table.setdefault(plate, {})
+    if record["event"] in ("exclude_well", "flag_well"):
         # Latest wins: re-excluding an already-excluded well simply replaces
         # the record in force, and both remain in the history.
         current[well_id] = record
     else:
         current.pop(well_id, None)
-        if not current:
-            state.exclusions.pop(plate, None)
+    if not current:
+        table.pop(plate, None)
+    return None
+
+
+def _apply_upload_event(state: Replay, record: dict) -> str | None:
+    """Track which uploaded exports are in force. Latest event per file wins.
+
+    Only the bookkeeping is checked here. Whether the file still exists and
+    still has the checksum it was uploaded with is checked by the pipeline
+    when it reads it, because that is where a missing or edited file would
+    otherwise do damage.
+    """
+    stored_as = str(record.get("stored_as") or "").strip()
+    if not stored_as:
+        return "stored_as is required for an upload event"
+    if (stored_as.startswith(("/", "\\")) or ".." in stored_as.split("/")):
+        return f"{stored_as!r} is not a path inside the uploads folder"
+
+    if record["event"] == "upload_export":
+        if not str(record.get("sha256") or "").strip():
+            return "sha256 is required for an upload_export event"
+        if stored_as in state.uploads:
+            return f"{stored_as} is already uploaded and in force"
+        state.uploads[stored_as] = record
+    else:
+        if stored_as not in state.uploads:
+            return (f"{stored_as} is not an upload in force, so there is "
+                    f"nothing to withdraw")
+        state.uploads.pop(stored_as)
     return None
 
 

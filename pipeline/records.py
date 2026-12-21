@@ -18,6 +18,7 @@ Two ideas, kept deliberately separate:
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 
 
@@ -62,6 +63,29 @@ class Flag:
 
 _log = logging.getLogger(__name__)
 
+_CITED_FILE = re.compile(r"[A-Za-z0-9_./-]+\.(?:csv|txt|md|yaml|xlsx|jsonl)\b")
+
+
+def _locate(c: "Correction") -> dict:
+    """Plate, well, read time and source file as fields of their own.
+
+    entity_key packs them into one string ('MC384-10233:F17',
+    'MC384-10236@2026-11-07 10:17:05'), which is unambiguous but means a
+    filter on a plate has to parse it. Splitting them here keeps the key as
+    stored and makes every correction findable by plain field match."""
+    where: dict = {}
+    key = c.entity_key or ""
+    if "@" in key:                       # plate@read_time
+        where["plate"], where["read_time"] = key.split("@", 1)
+    elif c.entity == "well" and ":" in key:   # plate:well
+        where["plate"], where["well"] = key.split(":", 1)
+    elif key:
+        where["plate"] = key
+    cited = _CITED_FILE.match(c.citation or "")
+    if cited:
+        where["file"] = cited.group(0)
+    return where
+
 
 def log_corrections(corrections: "list[Correction]", *, stage: str) -> None:
     """Emit one structured log line per correction.
@@ -90,6 +114,7 @@ def log_corrections(corrections: "list[Correction]", *, stage: str) -> None:
                 "stage": stage,
                 "entity": c.entity,
                 "entity_key": c.entity_key,
+                **_locate(c),
                 "field": c.field,
                 "old_value": c.old_value,
                 "new_value": c.new_value,

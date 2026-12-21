@@ -24,6 +24,7 @@ from pipeline.validation import well_grid
 
 INCLUDED = "#2563eb"
 EXCLUDED = "#dc2626"
+FLAGGED = "#d97706"     # amber: doubted by a person, still in the calculations
 FIT_LINE = "#111827"
 
 
@@ -43,6 +44,7 @@ def plate_heatmap(wells, *, value_col: str, title: str) -> go.Figure:
     grid = np.full((len(rows), len(cols)), np.nan)
     hover = [["" for _ in cols] for _ in rows]
     excluded_x, excluded_y = [], []
+    flagged_x, flagged_y = [], []
 
     row_index = {r: i for i, r in enumerate(rows)}
     for record in wells.to_dict("records"):
@@ -73,6 +75,12 @@ def plate_heatmap(wells, *, value_col: str, title: str) -> go.Figure:
                 f"{record.get('exclusion_reason') or 'no reason recorded'}")
             excluded_x.append(record["well_col"])
             excluded_y.append(record["well_row"])
+        flag = record.get("flag_reason")
+        if isinstance(flag, str) and flag:
+            lines.append(f"<b style='color:{FLAGGED}'>FLAGGED</b> "
+                         f"(still in the calculations): {flag}")
+            flagged_x.append(record["well_col"])
+            flagged_y.append(record["well_row"])
         hover[i][j] = "<br>".join(lines)
 
     figure = go.Figure(go.Heatmap(
@@ -89,6 +97,13 @@ def plate_heatmap(wells, *, value_col: str, title: str) -> go.Figure:
             marker=dict(symbol="square-open", size=13, color=EXCLUDED,
                         line=dict(width=2.5)),
             name="excluded", hoverinfo="skip", showlegend=True,
+        ))
+    if flagged_x:
+        figure.add_trace(go.Scatter(
+            x=flagged_x, y=flagged_y, mode="markers",
+            marker=dict(symbol="diamond-open", size=11, color=FLAGGED,
+                        line=dict(width=2.5)),
+            name="flagged (kept)", hoverinfo="skip", showlegend=True,
         ))
 
     figure.update_layout(
@@ -134,6 +149,23 @@ def dose_response(points, curve, *, title: str) -> go.Figure:
                            "%{customdata[1]}<br>%{x:.4g} µM<br>"
                            "%{y:.1f}% viability<extra></extra>"),
         ))
+
+    if "flag_reason" in points:
+        flagged = points[points["flag_reason"].notna()
+                         & (points["flag_reason"] != "")]
+        if not flagged.empty:
+            # A ring around the point, not a replacement for it: a flagged
+            # well is still in the fit, and the plot must say both things.
+            figure.add_trace(go.Scatter(
+                x=flagged["concentration_um"], y=flagged["viability_pct"],
+                mode="markers", name="flagged (still fitted)",
+                marker=dict(size=17, color="rgba(0,0,0,0)", symbol="circle",
+                            line=dict(width=2.5, color=FLAGGED)),
+                customdata=flagged[["well", "flag_reason"]].to_numpy(),
+                hovertemplate=("%{customdata[0]} — FLAGGED, still fitted<br>"
+                               "%{customdata[1]}<br>%{x:.4g} µM<br>"
+                               "%{y:.1f}% viability<extra></extra>"),
+            ))
 
     if curve is not None and _fittable(curve):
         low = float(points["concentration_um"].min())

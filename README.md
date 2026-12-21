@@ -18,6 +18,32 @@ docker compose run --rm sql          # the Challenge 2 queries
 
 Outputs land in `outputs/`, structured logs in `logs/pipeline.jsonl`.
 
+### The log
+
+One JSON object per line. Every line from a run carries that run's `run_id`
+and `run_kind` (`pipeline`, or `app_rebuild` when the app's **Rebuild** or an
+applied edit rebuilt the database), so one run's lines can be pulled out with
+a single filter. Each run starts the file afresh.
+
+- **One line per input file** (`event: input_file`): which file, what kind,
+  how many lines or rows came in and how many records came out. All eight
+  packet files have one, and so does every uploaded export.
+- **One line per stage** (`message: stage complete`): the counts that went in
+  and came out -- for example `transform` reports `wells_in` and `wells_out`
+  (2,688 each), and `load` reports `rows_in` and `rows_out`, so a stage that
+  silently dropped records shows up as two numbers that disagree.
+- **One line per change to the data** (`event: data_correction`) with the
+  rule, the reason and the citation; one per verification check with the
+  numbers its verdict rests on.
+- Plate, file and well are separate fields (`plate`, `file`, `well`), never
+  buried in the message text, so `jq 'select(.plate == "MC384-10236")'` works.
+
+An app **preview** computes a whole build but records nothing, so it writes a
+single line (`preview computed; nothing applied`) rather than hundreds of
+corrections that never happened.
+
+`tests/test_logging_requirements.py` pins every point above.
+
 ## How the pipeline is organised
 
 ```
@@ -33,9 +59,10 @@ parse  ->  transform  ->  QC  ->  fit  ->  load
 | load | `database.py` | Write ten tables to DuckDB |
 
 Before `parse`, the pipeline replays `outputs/manual_entries.jsonl` -- the
-append-only record of edits made in the app -- so an analyst's exclusions and
-run registrations are reapplied on every rebuild. See
-[Using the app](#using-the-app).
+append-only record of edits made in the app -- so an analyst's exclusions,
+run registrations and uploaded reader exports are reapplied on every rebuild.
+Uploaded exports are read from `outputs/uploads/` alongside the packet's own in
+`data/raw/reader_exports/`. See [Using the app](#using-the-app).
 
 ### A bench note is a claim, not an instruction
 
@@ -127,7 +154,8 @@ to one that was **never run**.
 ```sql
 -- exactly what needs re-screening, and why
 SELECT d.model_id, d.compound, q.qc_reasons
-FROM dose_response d JOIN plate_qc q ON q.plate_barcode = d.plate_barcodes[1]
+FROM dose_response d
+JOIN plate_qc q ON q.plate_barcode = split_part(d.plate_barcodes, ',', 1)
 WHERE d.fit_status = 'excluded_plate_failed';
 ```
 
@@ -187,35 +215,39 @@ numbers are still recorded as diagnostics. See **D17** in `DECISIONS.md`.
 | `dose_response` | 48 | Fitted curves per model x compound |
 | `corrections` | 51 | Every change made, with citation and verification |
 | `flags` | 4 | Open caveats, including those needing human confirmation |
-| `audit_log` | 0 | One row per edit made in the app; 0 until someone makes one |
+| `audit_log` | 0 | One row per edit made in the app (exclude, restore, flag, unflag, register, upload, withdraw); 0 until someone makes one |
 
 Excluded wells stay in `well_reads` with `is_excluded` and `exclusion_reason`,
 so any result can be recomputed with them included.
 
-`audit_log` carries `seq`, `ts`, `actor` and `actor_name`, the `action`, the
-`plate_barcode` and `well` it touched, and the reason given. It is a mirror of
-the JSONL ledger, rebuilt from it on every run, so the database can be deleted
-without losing a single edit. The whole history of manual work answers to one
-query:
+`audit_log` carries `seq`, `occurred_at`, `actor` and `actor_name`, the
+`action`, the `plate_barcode` and `well` it touched (or, for an upload, the
+stored file in `target`), a `batch_id` shared by wells changed in one action,
+and the reason given. It is a mirror of the JSONL ledger, rebuilt from it on
+every run, so the database can be deleted without losing a single edit. The
+whole history of manual work answers to one query:
 
 ```sql
-SELECT seq, ts, actor, action, plate_barcode, well, reason
+SELECT seq, occurred_at, actor, action, target, batch_id, reason
 FROM audit_log ORDER BY seq;
 ```
 
-### Three views
+### Five views
 
 The base tables are normalised: a compound and its concentration are facts
 about a **layout position**, not about a well read, so they are stored once
 in `layout_wells` rather than copied onto all 2,688 well rows. That avoids
 duplicated facts, but it puts a three-way join between a reader and the most
-useful question there is. Two views remove that cost:
+useful question there is. The first two views remove that cost; the other
+three resolve the app's edit history to what is in force now:
 
 | View | Row grain | Use it for |
 |---|---|---|
 | `well_results` | one row per well per plate read | the analysis-ready table: well, compound, concentration (always µM), raw RLU, % viability, exclusion status and the plate's QC verdict, all in one place |
 | `curve_flags` | one row per curve per open flag | the full message and evidence behind the codes in `dose_response.flags` |
-| `manual_exclusions_current` | one row per well currently excluded by hand | what the app's edits add up to **now**, after an exclusion that was later undone cancels out (latest event wins) |
+| `manual_exclusions_current` | one row per well currently excluded by hand | what the app's edits add up to **now**, after an exclusion that was later undone cancels out (latest event wins); `batch_id` groups wells excluded together |
+| `well_flags_current` | one row per well currently flagged | wells someone doubted but kept in the calculations, with who flagged them and why; a cleared flag is in `audit_log` but not here |
+| `uploads_current` | one row per uploaded reader export in use | which uploads count **now**; a withdrawn upload is in `audit_log` but not here |
 
 ```sql
 SELECT compound, concentration_um, raw_rlu, viability_pct
@@ -240,11 +272,11 @@ later. A full name is optional and only makes the audit trail easier to read.
 | Screen | The question it answers |
 |---|---|
 | **Overview** | *Did my plate work?* Every run with its QC verdict, Z', signal window and the reason for any failure. Start here. |
-| **Plate view** | *What actually happened on the plate?* The 384 wells as a heatmap in their real positions. Excluded wells are outlined in red and still drawn -- you can see what was dropped and why. Hover any well for its compound, dose, RLU and viability. |
+| **Plate view** | *What actually happened on the plate?* The 384 wells as a heatmap in their real positions. Excluded wells are outlined in red and still drawn -- you can see what was dropped and why. Flagged wells carry an amber diamond. Hover any well for its compound, dose, RLU and viability. |
 | **Results** | *What did my compound do?* Pick a model and compound: the dose-response curve with every individual well plotted, and IC50, Emax and AUC beside it. |
 | **Compare models** | *Does this drug hit the line it should?* One compound across every organoid line tested, so a matched genotype can be read against the unmatched ones in a single view. |
-| **Data entry** | *Something was wrong with that well.* Exclude a well, restore one, or register a run that is not on the run sheet. |
-| **Audit trail** | *Who changed what?* Every edit, in order, with who made it, when, and why. |
+| **Data entry** | *Something was wrong with those wells, or I have a new plate.* Exclude, flag or restore wells -- one, several, or a whole row or column at once -- register a run, and upload or withdraw a reader export. |
+| **Audit trail** | *Who changed what?* Every edit, in order, with who made it, when, and why, and the wells flagged right now. |
 
 ### Numbers are shown the way they were measured
 
@@ -260,18 +292,28 @@ The app never prints a number that looks more certain than it is.
   as codes. If you see a bare code, the catalog in `config/mappings.yaml`
   needs a line adding; that is a documentation gap, not a data problem.
 
-### Excluding a well
+### Excluding wells
 
-**Data entry → Exclude a well.** Pick the plate, then the well -- the dropdown
+**Data entry → Exclude or flag wells**, with **Exclude** chosen. Pick the plate, then the wells -- the list
 shows you the compound, the dose and the current viability next to each
-position, so you are choosing a well you recognise rather than a coordinate.
-Pick a reason from the list (the eight entries are drawn from defects that
-actually occurred in this dataset) or choose *Other* and write your own.
+position, so you are choosing wells you recognise rather than coordinates. To
+take out a whole row or column at once (a dried edge, a bad dispenser
+channel), pick it under **Whole row** or **Whole column** and press **Add**.
+Pick one reason for the lot from the list (the entries are drawn from defects
+that actually occurred in this dataset) or choose *Other* and write your own.
 
-Then **Preview**. This is the part that matters: before anything is committed,
-the app reruns the real pipeline and shows you **every curve that moves**, with
-IC50, Emax and AUC before and after, and any QC verdict that flips. Only then
-does **Commit** appear.
+Then **Preview effect**. This is the part that matters: before anything is
+recorded, the app reruns the real pipeline and shows you **every curve that
+moves**, with IC50, Emax and AUC before and after, and any QC verdict that
+flips. Only then does **Apply and record** appear. Change the selection after
+previewing and the preview is discarded, so what you apply is always what you
+saw.
+
+A selection is **all or nothing**. If any well in it cannot be excluded --
+already excluded, say -- nothing is recorded, and the message names every
+well that needs taking out. Each well is still recorded on its own line of
+the audit trail, sharing a batch number, so one well of a batch can later be
+restored by itself.
 
 Preview is there because the consequence of an exclusion is usually larger than
 it looks. Excluding a single vehicle well on MC384-10233 moves **eight** curves,
@@ -279,28 +321,82 @@ not one, because the vehicle median is the 100% anchor for the whole plate. An
 app that applied the edit silently would have hidden that.
 
 Nothing is deleted. The well stays in the database with its original reading;
-it is marked excluded, not removed. **Restore a well** undoes it, and also
-requires a reason -- undoing a judgment is a judgment.
+it is marked excluded, not removed. **Restore or unflag wells → An exclusion** undoes it, and also
+requires a reason -- undoing a judgment is a judgment. Wells excluded together
+can be put back together: pick the batch under **Wells excluded together** and
+press **Select batch**.
+
+### Flagging a well you are unsure about
+
+**Data entry → Exclude or flag wells**, with **Flag** chosen. For the well
+that looks odd but that you are not prepared to drop -- a meniscus you did not
+like, a reading you want someone else to look at. Before flagging existed,
+that doubt had nowhere to go: you either excluded the well or said nothing.
+
+A flag **changes no number**. The well stays in normalization, QC and every
+fit, so the preview says exactly that rather than recomputing anything. What
+changes is that the doubt is recorded and visible: an amber diamond on the
+plate map, an amber ring on the point in the dose-response plot (with a note
+under the curve naming the flagged wells in it), and a line in the audit
+trail with who flagged it and why. The same picker, row and column shortcuts
+and all-or-nothing rule apply as for exclusions; flagged wells are marked
+**FLAGGED** in the list.
+
+**Restore or unflag wells → A flag** clears it, with a reason. Flags and
+exclusions are separate histories: clearing a flag never restores an
+excluded well, and flagging an excluded well never hides its exclusion.
 
 ### Registering a run that is not on the run sheet
 
-**Data entry → Register a run.** For a plate that was read but never written
+**Data entry → Register a plate run.** For a plate that was read but never written
 down. The form checks what it can: the model has to exist (a near-miss offers
 you the right one rather than just refusing), the date has to be a real ISO
 date, the barcode has to be well-formed and not already registered. A run
-registered this way is recorded as app-sourced and raises a flag, because a
-run nobody wrote on the sheet is worth a second look even once it is in.
+registered this way is recorded as app-sourced: `plate_runs.source` reads
+`app (<initials>)` instead of a run-sheet line, so it is always possible to
+tell which runs were never written on the sheet.
 
 ### Adding a new reader export
 
-The app does not take file uploads. To add a plate:
+**Data entry → Upload a reader export.** Register the plate first (above),
+then choose the `.txt` file the reader exported and press **Preview upload**.
+The app parses it with the pipeline's own parser and refuses, with a message,
+anything that would cause trouble later:
 
-1. Drop the reader export into `data/raw/reader_exports/`.
-2. Press **Rebuild** in the sidebar (or `docker compose run --rm pipeline`).
+- a file that is not a reader export, is cut off mid-plate, is empty, is not
+  plain text, or is over 5 MB (a real export is under 10 KB);
+- a plate in it that is not registered -- the pipeline will not guess which
+  model a plate belongs to;
+- a read the database already has (same plate, same read time), the same file
+  uploaded twice, or a file named like one of the original exports.
 
-A full rebuild takes about three seconds, which is why the app rebuilds rather
-than patching the database in place: every number on screen comes from the same
-code path as a clean run, so the app and the pipeline cannot drift apart.
+The preview then shows the new plate's QC verdict and every curve the upload
+adds or changes. If a plate in the file **already has reader data**, the
+preview says so: the newer read becomes the one that counts and the earlier
+read is kept, marked superseded -- the same rule the pipeline already applies
+to MC384-10236, which was read twice.
+
+**An upload can be undone.** Under **Uploaded exports in use**, pick it, give a
+reason and preview the withdrawal. Withdrawing stops the export counting --
+for a re-read, the earlier read becomes the one that counts again -- but
+deletes nothing: the file is kept and both the upload and the withdrawal stay
+in the audit trail. If the plate has no other reader data, the preview warns
+that its results will disappear, and that any wells you excluded by hand on it
+will stop applying and raise a flag until the export is uploaded again.
+
+Uploaded files are stored in `outputs/uploads/`, never in `data/`, which must
+stay byte-identical to the packet. Each upload is recorded with the file's
+SHA-256: if the file on disk is later edited or deleted, the pipeline does not
+load it, flags it, and carries on with everything else.
+
+Without the app, the same plate can be added by dropping the export into
+`data/raw/reader_exports/` and running `docker compose run --rm pipeline` (or
+pressing **Rebuild** in the sidebar). That route has no preview and no undo.
+
+Every change rebuilds the whole database, which takes about three seconds. That
+is why the app rebuilds rather than patching the database in place: every
+number on screen comes from the same code path as a clean run, so the app and
+the pipeline cannot drift apart.
 
 ### Your edits survive a rebuild
 
@@ -342,9 +438,16 @@ the first thing to add before more than one person uses it.
 with no lock. Two people editing at once could interleave writes. Fixing this
 properly means a file lock or moving the ledger into a database that has one.
 
-**No file upload.** A new reader export has to be dropped into
-`data/raw/reader_exports/` on disk, then Rebuild pressed. Upload was explicitly
-out of scope; the workflow is documented above instead of being left implicit.
+**Hand exclusions follow the plate, not the read.** A well excluded on one read
+of a plate is excluded on every read of it, including a re-read uploaded
+later. That is right for a physical defect (a cracked well is still cracked)
+and wrong for a read artefact, which a re-read may have fixed. Today the
+scientist has to restore the well after uploading the re-read.
+
+**Uploads live in `outputs/`.** That folder is not in version control and is
+not backed up by anything in this repo. Losing it loses the uploaded files;
+the audit trail survives in the ledger, and the pipeline flags every upload
+whose file is missing rather than failing.
 
 **You cannot annotate without excluding.** If a well looks odd but you are not
 prepared to drop it, there is nowhere to say so. That is the gap I would close
@@ -389,6 +492,7 @@ diagnostic rather than used to exclude anything. See **D17**.
   got wrong first
 - `config/annotations.yaml` -- bench-note claims, each with its quote and the
   check that verifies it
-- `logs/pipeline.jsonl` -- structured log; verification checks publish the
-  numbers their verdicts rest on, so the arithmetic can be redone
+- `logs/pipeline.jsonl` -- structured log (see **The log** above);
+  verification checks publish the numbers their verdicts rest on, so the
+  arithmetic can be redone
 - `AI_USAGE.md` -- how AI tools were used

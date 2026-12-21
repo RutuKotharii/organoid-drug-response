@@ -96,10 +96,12 @@ def load_annotations(path=ANNOTATIONS_FILE) -> list[Annotation]:
                 payload=payload,
             ))
 
-    log.info(
-        "loaded annotations count=%d plates=%d",
-        len(annotations), len({a.plate_barcode for a in annotations}),
-    )
+    log.info("input file processed", extra={
+        "event": "input_file", "file": path.name, "kind": "annotations",
+        "entries_in": sum(len(e or []) for e in
+                          (document.get("plates") or {}).values()),
+        "annotations_out": len(annotations),
+        "plates": len({a.plate_barcode for a in annotations})})
     return annotations
 
 
@@ -158,7 +160,8 @@ def triage_bench_notes(path=BENCH_NOTES,
 
     hits: list[TriageHit] = []
     entry = ""
-    for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    lines = path.read_text(encoding="utf-8").splitlines()
+    for lineno, line in enumerate(lines, 1):
         if line.startswith("**"):
             entry = line.strip("* ")
             continue
@@ -185,14 +188,13 @@ def triage_bench_notes(path=BENCH_NOTES,
         hits.append(TriageHit(lineno, entry, text, categories, covered))
 
     uncovered = [h for h in hits if not h.covered]
-    log.info(
-        "bench note triage lines_flagged=%d covered=%d uncovered=%d",
-        len(hits), len(hits) - len(uncovered), len(uncovered),
-    )
+    log.info("input file processed", extra={
+        "event": "input_file", "file": path.name, "kind": "bench_notes",
+        "lines_in": sum(1 for l in lines if l.strip()),
+        "lines_flagged": len(hits), "covered": len(hits) - len(uncovered),
+        "uncovered": len(uncovered)})
     for hit in uncovered:
-        log.warning(
-            "bench note not covered by any annotation line=%d entry=%r text=%r "
-            "categories=%s",
-            hit.lineno, hit.entry, hit.text, hit.categories,
-        )
+        log.warning("bench note not covered by any annotation", extra={
+            "file": path.name, "line": hit.lineno, "entry": hit.entry,
+            "text": hit.text, "categories": hit.categories})
     return hits

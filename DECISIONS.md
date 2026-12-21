@@ -13,7 +13,7 @@ alongside the fix rather than quietly replaced.
 
 ## At a glance
 
-Twenty data decisions and thirteen design decisions. The one-line version:
+Twenty data decisions and eighteen design decisions. The one-line version:
 
 | # | Decision | Verified by |
 |---|---|---|
@@ -42,7 +42,11 @@ Design decisions **A1–A5** cover the stack, the read-only data mount, parsing
 the layouts twice and cross-checking, JSON Lines logging, and the explicit
 4PL fit. **A6–A13** cover the app: the ledger that outlives the database,
 preview-before-commit, validation shared with the pipeline, honest rendering,
-and the two display bugs this design did *not* catch on its own.
+and the two display bugs this design did *not* catch on its own. **A14–A16**
+cover excluding many wells at once, uploading and withdrawing reader exports,
+and the bugs a review of the finished app turned up. **A17** adds flagging a
+well without excluding it, and **A18** what the log records and why a preview
+writes one line.
 
 ---
 
@@ -790,6 +794,153 @@ hit, not by using the app — and the second would have been invisible.
   are drawn from defects that actually occurred here, and the next lab's list
   will differ. None of this should require editing Python.
 
+### A14: Several wells can be excluded or restored in one action, all or nothing
+
+- **Observed:** the one real plate defect in this dataset, row P of
+  MC384-10234 (D10), is 24 wells with a single cause. One-well-at-a-time entry
+  meant 24 confirmations, 24 chances to type the reason differently, and an
+  easy way to miss a well.
+- **Decision:** the well picker takes several wells, with **Whole row** and
+  **Whole column** shortcuts. One reason, one preview, one confirmation. Each
+  well is still written as its own ledger event, all sharing a `batch_id`.
+  Restoring is symmetric: several wells, or a whole batch, at once.
+- **All or nothing.** If any well in a batch is invalid (already excluded, not
+  on the plate), nothing is recorded and the message names every offending
+  well. Recording the valid part would make what was recorded differ from what
+  was previewed.
+- **Rejected:** one event naming many wells. It would have made restoring a
+  single well of a batch a special case in the replay, the audit trail and
+  the `manual_exclusions_current` view. Per-well events with a shared id keep
+  every existing path unchanged; `audit_log.batch_id` is the only schema
+  change.
+- **Rejected for now:** selecting wells by dragging on the heatmap. More
+  natural, but Streamlit 1.40's chart selection is newer and much harder to
+  test; it stays on the list below.
+- **Also changed:** the preview is voided whenever its inputs change, so
+  **Apply** can never record a selection other than the one previewed. The
+  picker offers only the read of a plate that counts, because MC384-10236 was
+  read twice (D2) and used to list every well twice with two viabilities.
+
+### A15: Reader exports can be uploaded in the app, and an upload can be withdrawn
+
+- **Decision:** **Data entry → Upload a reader export** parses the file with
+  the pipeline's own parser, previews the QC verdict and every curve it adds
+  or changes, and records it only on **Apply**. Refused at upload, with a
+  message: a file that is not an export or is cut off, empty, binary or over
+  5 MB; a plate that is not registered; a read already loaded; the same file
+  twice; a name that clashes with an original export.
+- **Where files go:** `outputs/uploads/<first 12 hex of SHA-256>/<name>`. Not
+  `data/raw/reader_exports/`: `data/` is mounted read-only (A2) and must stay
+  byte-identical to the packet. Content-addressed folders mean a re-upload or
+  two files with one name can never overwrite anything.
+- **What counts is decided by the ledger, not the folder.** A file is read only
+  while an `upload_export` event is in force for it *and* its SHA-256 still
+  matches. A file edited or deleted on disk afterwards is not loaded, raises a
+  flag needing confirmation, and the rest of the build carries on. A stray
+  file nobody uploaded is ignored.
+- **Re-reads are allowed, with a warning and an undo.** A plate that already
+  has reader data gets the rule D2 already applies: the latest read counts and
+  the earlier one is kept, superseded. The preview says this before anything
+  is recorded. **Withdrawing** appends a `withdraw_export` event and deletes
+  nothing; the earlier read counts again, and both events stay in the audit
+  trail. Deleting the file was rejected because the history would then record
+  an upload whose contents could no longer be checked.
+- **Hand exclusions on a withdrawn plate:** if the withdrawn export was a
+  plate's only data, exclusions recorded on it no longer have anything to
+  apply to. The withdraw preview says so, and on rebuild each raises the
+  existing `ledger_record_refused` flag rather than vanishing; they apply
+  again if the export is re-uploaded. A quieter "dormant" state was rejected
+  as a second, less visible kind of "not applied".
+- **A plate with no registered run** stops the pipeline when it comes from
+  `data/` (unchanged: never guess a plate's model). When it comes from an
+  upload it is dropped and flagged instead, because a registration can stop
+  replaying later and one upload must not then make the database unbuildable.
+
+### A16: Bugs a review of the finished app found
+
+Kept for the same reason as A12: each was invisible from normal use of the
+screen it lived on.
+
+- **Confirming a canonicalized barcode recorded nothing.** Typing
+  `mc384-10241` showed "confirm below"; pressing **Yes, register it** reran
+  the script, on which the form reports itself *not* submitted, and the
+  handler returned before it reached the confirm button. No error, no record.
+- **Every preview after the first manual exclusion crashed.** All tabs are
+  drawn on every run, so the Exclude and Restore tabs both drew the pending
+  preview and its buttons; Streamlit refuses a duplicate key. Restoring a well
+  could therefore never work. The preview is now drawn only in the tab that
+  made it.
+- **Two README queries returned the wrong thing.** The re-screening example
+  indexed `plate_barcodes[1]` on a comma-joined string and got the letter `M`,
+  so it returned 0 rows instead of 8; the audit-trail example selected a `ts`
+  column that `audit_log` names `occurred_at`. Both now run as written.
+- **The README claimed a flag that did not exist.** It said an app-registered
+  run raises a flag; it is marked in `plate_runs.source` instead, and the text
+  now says so.
+- **A plate read twice offered every well twice.** The exclusion picker
+  listed MC384-10236's wells from both reads, the superseded one included, so
+  each position appeared twice with two different viabilities. It now offers
+  only the read that counts.
+- **A test overwrote the pipeline's log.** The new app tests configure logging
+  the way the app does, which opens `logs/pipeline.jsonl` in write mode and
+  would have replaced the log `test_logging_completeness` checks. The tests
+  now log to a scratch file.
+- **Found by:** driving each screen headlessly (Streamlit `AppTest`) and
+  running every query the README prints. `tests/test_app_flows.py` now does
+  the first on every test run.
+
+### A17: A well can be flagged without being excluded
+
+- **Decision:** a second kind of well event, `flag_well` / `unflag_well`,
+  recorded in the same ledger with the same rules as an exclusion -- initials,
+  a reason, all or nothing, one event per well sharing a batch number -- but
+  read by nothing that computes. A flagged well stays in normalization, QC and
+  every fit. It is drawn as an amber diamond on the plate map and an amber
+  ring on the dose-response plot, listed under the curve, in the audit trail
+  and in a `well_flags_current` view.
+- **Why:** the brief asks that a technician can "flag or exclude" wells, and
+  until now the only way to record doubt was to drop the well. Someone not
+  prepared to drop it recorded nothing, and an unrecorded doubt is the failure
+  A6–A11 exist to prevent. This was item 8 under *If I had more time*.
+- **Flags and exclusions are separate histories.** Both "currently in force"
+  views pick the latest event per well; ranked across both kinds, a flag
+  recorded after an exclusion would have made the exclusion vanish from
+  `manual_exclusions_current`. Each view now ranks only its own events, and
+  clearing a flag never restores an excluded well. Both are tested.
+- **No preview build.** A flag changes no number, so its preview runs no
+  pipeline; it says that, and what will be recorded. A flag is also not a
+  correction -- it does not appear in the `corrections` table -- because it
+  changes no data.
+- **Trade-off:** a flag never feeds the QC verdict. A plate with many flagged
+  wells still passes on its numbers. That is deliberate (a flag is a
+  question, not an answer) but it means a reviewer has to look at the flags.
+
+### A18: What the log records, and why a preview writes one line
+
+- **Decision:** on top of A4, every line carries a `run_id` and `run_kind`;
+  every input file gets one `input_file` line with counts in and out; every
+  stage's `stage complete` line has counts in and out; and plate, file, well
+  and read time are fields of their own on every line, corrections included,
+  rather than words in a message or parts of a packed key.
+- **Why:** Challenge 1 asks that every input file processed and every data
+  correction be logged, with structured context. A review found four places
+  this was only nearly true. The five non-reader inputs each had a summary
+  line, but none named its file or said how much had come in. Some stages logged what they produced but not what they were
+  given, so a dropped record left no trace. Twenty-two log calls were
+  `%`-formatted, putting the plate inside the text. Corrections named their
+  plate only as part of `MC384-10233:F17`.
+- **Previews:** the app previews an edit by running the whole pipeline. That
+  wrote the run's corrections to the log -- 51 lines per preview, plus one
+  for the proposed exclusion -- for a run that was never applied. A cancelled
+  preview made the log claim a correction that never happened. A preview now
+  runs in its own context and writes a single `preview computed; nothing
+  applied` line. A real rebuild gets a new `run_id` and starts the file
+  afresh, so the log always describes the database on disk.
+- **Pinned by:** `tests/test_logging_requirements.py`.
+- **Trade-off:** one file per run means a rebuild discards the previous run's
+  log. The ledger and `audit_log` keep the history of edits, so what is lost
+  is only the previous run's diagnostics.
+
 ---
 
 ## Problems found but not fixed
@@ -848,21 +999,19 @@ In priority order:
    a release when a note matches a category that has no corresponding
    annotation, so an unread note cannot pass silently.
 
-On the app specifically:
+### On the app specifically
 
-8. **Let a scientist annotate a well without excluding it.** The single largest
-   gap. Today the only way to record doubt about a well is to drop it, so
-   anyone unwilling to drop it records nothing — and a doubt that goes
-   unrecorded is exactly what A6 through A11 exist to prevent. A `note` event
-   on the existing ledger would cover it; the machinery is already there.
-9. **Real authentication.** The sidebar identity is self-attested. The audit
-   trail is therefore an honest record of a cooperative lab and not evidence
-   against a hostile one, and it should not be mistaken for the second.
-10. **A reviewable QC override.** A plate that fails is failed, and a human who
-    disagrees has to edit `config/mappings.yaml` and rerun. That is auditable
-    but slow, and it pushes a scientific judgment into a config file. An
-    override event — reason required, flagged, never silent — belongs in the
-    ledger beside the exclusions.
-11. **A lock on the ledger.** One Streamlit process appends with no lock. Two
-    simultaneous editors could interleave writes. Not a problem at one user;
-    the first thing to fix at two.
+Ordered by what a working scientist would feel first. Every one of these is an
+event type or a widget on machinery that already exists; none needs a redesign.
+
+| # | What to add | Why it matters |
+|---|---|---|
+| 8 | ~~**A `note` event — annotate a well without excluding it**~~ | **Done** as flagging — see A17. Was the largest gap. Today the only way to record doubt is to drop the well, so anyone unwilling to drop it records nothing. A doubt that goes unrecorded is the exact failure A6–A11 exist to prevent, and the ledger already supports a new event type |
+| 9 | **Click the well on the heatmap to exclude it** | You spot an outlier on the plate map, then have to find it again in a dropdown. The eye has already done the work; the hand should not repeat it. Wrong-well selection is the likeliest data-entry error here and this removes the step where it happens |
+| 10 | ~~**Exclude a row, column or region in one action**~~ | **Done** for rows, columns and any list of wells — see A14. An arbitrary rectangular region is still not offered |
+| 11 | **Draw the preview, don't only tabulate it** | Preview reports the before/after numbers but not the shape. Overlaying the two curves would show *how* the fit moved, which is what tells a scientist whether the exclusion fixed a point or bent the curve |
+| 12 | **Surface refused replay events in the app** | A refused edit raises a flag and is counted in the CLI summary, but someone who only ever opens the app has to notice a flag to find out their edit did not apply. It should say so where they made it |
+| 13 | **Undo straight from the audit trail** | Restoring a well means switching tabs and re-identifying it. The row that records the edit is where the person is looking when they decide to reverse it |
+| 14 | **A reviewable QC override** | A plate that fails is failed; a human who disagrees must edit `config/mappings.yaml` and rerun. That is auditable but slow, and it pushes a scientific judgment into a config file. An override event — reason required, flagged, never silent — belongs in the ledger |
+| 15 | **Real authentication, and a lock on the ledger** | The identity is self-attested and one process appends without a lock. Together these make the audit trail an honest record of a cooperative lab, not evidence against a hostile one, and they are what must change before a second person uses it |
+| 16 | **Let a re-read shed exclusions that were about the old read** | A hand exclusion follows the plate, so it applies to every read of it, including a re-read uploaded later (A15). Right for a cracked well, wrong for a read artefact the re-read fixed. Recording which read an exclusion was made on, and asking on upload whether to carry it over, would close it |

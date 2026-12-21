@@ -67,8 +67,8 @@ def sidebar() -> str:
 
     st.sidebar.divider()
     st.sidebar.caption(
-        "**Added a reader export?** Drop it into "
-        "`data/raw/reader_exports/` and rebuild.")
+        "**New reader export?** Upload it under **Data entry → Upload a "
+        "reader export**. Rebuild reruns the pipeline from the raw files.")
     if st.sidebar.button("Rebuild from raw files", use_container_width=True):
         with st.spinner("Running the pipeline…"):
             engine.rebuild()

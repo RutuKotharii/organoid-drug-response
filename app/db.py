@@ -89,31 +89,41 @@ def wells(version: int, plate_barcode: str, read_time=None) -> pd.DataFrame:
     # are facts about a LAYOUT POSITION and live in layout_wells, so the view
     # is the join that puts them back together. Querying well_reads directly
     # would mean re-deriving that join here, and getting it wrong.
+    # flag_reason comes from the hand-flag view: a flagged well is doubted
+    # but still in every calculation, so it is marked rather than hidden.
     sql = """
-        SELECT well_row, well_col, well_row || well_col AS well,
-               well_type, compound, concentration_um, raw_rlu,
-               token, viability_pct, is_excluded, exclusion_reason
-        FROM well_results
-        WHERE plate_barcode = ?
+        SELECT w.well_row, w.well_col, w.well_row || w.well_col AS well,
+               w.well_type, w.compound, w.concentration_um, w.raw_rlu,
+               w.token, w.viability_pct, w.is_excluded, w.exclusion_reason,
+               f.reason AS flag_reason
+        FROM well_results w
+        LEFT JOIN well_flags_current f
+               ON f.plate_barcode = w.plate_barcode
+              AND f.well = w.well_row || w.well_col
+        WHERE w.plate_barcode = ?
     """
     params: list = [plate_barcode]
     if read_time is not None:
-        sql += " AND read_time = ?"
+        sql += " AND w.read_time = ?"
         params.append(read_time)
-    return _query(sql + " ORDER BY well_row, well_col", params)
+    return _query(sql + " ORDER BY w.well_row, w.well_col", params)
 
 
 @st.cache_data(show_spinner=False)
 def curve_wells(version: int, model_id: str, compound: str) -> pd.DataFrame:
     """The individual wells behind one curve, excluded ones included."""
     return _query("""
-        SELECT plate_barcode, well_row || well_col AS well,
-               concentration_um, viability_pct, is_excluded, exclusion_reason
-        FROM well_results
-        WHERE model_id = ? AND compound = ?
-          AND well_type = 'treatment' AND concentration_um IS NOT NULL
-          AND viability_pct IS NOT NULL
-        ORDER BY concentration_um
+        SELECT w.plate_barcode, w.well_row || w.well_col AS well,
+               w.concentration_um, w.viability_pct, w.is_excluded,
+               w.exclusion_reason, f.reason AS flag_reason
+        FROM well_results w
+        LEFT JOIN well_flags_current f
+               ON f.plate_barcode = w.plate_barcode
+              AND f.well = w.well_row || w.well_col
+        WHERE w.model_id = ? AND w.compound = ?
+          AND w.well_type = 'treatment' AND w.concentration_um IS NOT NULL
+          AND w.viability_pct IS NOT NULL
+        ORDER BY w.concentration_um
     """, [model_id, compound])
 
 
@@ -218,3 +228,36 @@ def plates_with_data(version: int) -> list[str]:
     frame = _query("SELECT DISTINCT plate_barcode FROM well_reads "
                    "ORDER BY plate_barcode")
     return frame["plate_barcode"].tolist()
+
+
+@st.cache_data(show_spinner=False)
+def loaded_reads(version: int) -> list[tuple[str, str]]:
+    """Every (plate, read time) in the database, as the upload check needs it."""
+    frame = _query("SELECT plate_barcode, read_time FROM plate_reads")
+    return [(r["plate_barcode"], str(r["read_time"]))
+            for r in frame.to_dict("records")]
+
+
+@st.cache_data(show_spinner=False)
+def current_uploads(version: int) -> pd.DataFrame:
+    return _query("SELECT * FROM uploads_current ORDER BY occurred_at DESC")
+
+
+@st.cache_data(show_spinner=False)
+def current_read_time(version: int, plate_barcode: str):
+    """The read of a plate that counts (not superseded), or None.
+
+    A plate read twice has two sets of wells. Picking wells to exclude from
+    both would list every position twice, with two different viabilities.
+    """
+    frame = _query("SELECT read_time FROM plate_reads "
+                   "WHERE plate_barcode = ? AND NOT is_superseded", [plate_barcode])
+    if frame.empty:
+        return None
+    return frame["read_time"].iloc[0].to_pydatetime()
+
+
+@st.cache_data(show_spinner=False)
+def current_flags(version: int) -> pd.DataFrame:
+    return _query("SELECT * FROM well_flags_current "
+                  "ORDER BY plate_barcode, well")

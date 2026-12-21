@@ -29,8 +29,12 @@ from __future__ import annotations
 
 import datetime as _dt
 import difflib
+import hashlib
 import re
 from dataclasses import dataclass, field
+from pathlib import PurePath
+
+from pipeline import parse_reader
 
 from pipeline.config import (UnmappedValueError, canonical_layout,
                              canonical_model, canonical_plate)
@@ -190,11 +194,12 @@ def validate_operator(initials: object, full_name: object = "") -> Result:
     return result
 
 
-def _validate_reason(result: Result, reason: object, *, action: str) -> str:
+def _validate_reason(result: Result, reason: object, *, action: str,
+                     subject: str = "a well") -> str:
     text = "" if reason is None else str(reason).strip()
     if not text:
-        result.problem("reason", f"A reason is required to {action} a well. "
-                                 f"It is kept in the audit trail.")
+        result.problem("reason", f"A reason is required to {action} "
+                                 f"{subject}. It is kept in the audit trail.")
     elif len(text) < MIN_REASON_CHARS:
         result.problem("reason",
                        f"The reason is too short to be useful to someone "
@@ -321,6 +326,105 @@ def validate_unexclusion(*, plate_barcode: object, well: object,
 
 
 # --------------------------------------------------------------------------
+# several wells in one action
+# --------------------------------------------------------------------------
+#
+# A batch is all or nothing. One reason, one preview, one confirmation: if any
+# well in it is wrong, nothing is recorded, and the message names every
+# offending well so it can be taken out and the batch previewed again. Writing
+# the valid part would make what was recorded differ from what was previewed.
+#
+# Each well is still its own ledger event, sharing a batch_id. Replay, the
+# audit trail and restoring a single well therefore work exactly as they do
+# for a well excluded on its own.
+
+def _merge(into: Result, one: Result, label: str) -> None:
+    for problem in one.problems:
+        # Initials and reason are the same for every well, so their problems
+        # are reported once rather than once per well.
+        if problem.field in ("initials", "reason"):
+            if problem not in into.problems:
+                into.problems.append(problem)
+        else:
+            into.problems.append(Problem(
+                problem.field, f"{label}: {problem.message}",
+                problem.suggestions))
+
+
+def _unique(items: list) -> list:
+    return list(dict.fromkeys(items))
+
+
+def validate_exclusions(*, plate_barcode: object, wells: list, reason: object,
+                        initials: object, full_name: object = "",
+                        known_plates: list[str], wells_on_plate: list[str],
+                        already_excluded: list[str],
+                        batch_id: str | None = None) -> Result:
+    """Exclude one or more wells on one plate, as a single action.
+
+    `value` is {"events": [...]}, one exclude_well event per well. They carry
+    `batch_id` when there is more than one, so the batch can be found and
+    restored together later.
+    """
+    result = Result()
+    wells = _unique([w for w in (wells or []) if str(w).strip()])
+    if not wells:
+        result.problem("well", "Pick at least one well to exclude.")
+        return result
+
+    events = []
+    for well in wells:
+        one = validate_exclusion(
+            plate_barcode=plate_barcode, well=well, reason=reason,
+            initials=initials, full_name=full_name,
+            known_plates=known_plates, wells_on_plate=wells_on_plate,
+            already_excluded=already_excluded)
+        _merge(result, one, str(well).strip())
+        if one.ok:
+            events.append(one.value)
+
+    if result.ok:
+        if len(events) > 1 and batch_id:
+            events = [{**e, "batch_id": batch_id} for e in events]
+        result.value = {"events": events}
+    return result
+
+
+def validate_unexclusions(*, items: list[tuple[str, str]], reason: object,
+                          initials: object, full_name: object = "",
+                          known_plates: list[str],
+                          currently_excluded: dict[str, list[str]],
+                          batch_id: str | None = None) -> Result:
+    """Restore one or more hand-excluded wells, possibly across plates.
+
+    `items` is [(plate_barcode, well), ...]; `currently_excluded` maps each
+    plate to its wells excluded by hand right now.
+    """
+    result = Result()
+    items = _unique([(str(p), str(w)) for p, w in (items or [])])
+    if not items:
+        result.problem("well", "Pick at least one well to restore.")
+        return result
+
+    events = []
+    for plate, well in items:
+        one = validate_unexclusion(
+            plate_barcode=plate, well=well, reason=reason,
+            initials=initials, full_name=full_name,
+            known_plates=known_plates,
+            currently_excluded=currently_excluded.get(plate, []))
+        _merge(result, one, f"{plate} {well}")
+        if one.ok:
+            events.append(one.value)
+
+    if result.ok:
+        if len(events) > 1 and batch_id:
+            events = [{**e, "batch_id": batch_id} for e in events]
+        result.value = {"events": events}
+    return result
+
+
+# --------------------------------------------------------------------------
 # run registration
 # --------------------------------------------------------------------------
 
@@ -439,4 +543,262 @@ def validate_registration(*, plate_barcode: object, model_id: object,
             "notes": str(notes or "").strip(),
             **operator.value,
         }
+    return result
+
+
+# --------------------------------------------------------------------------
+# reader-export uploads
+# --------------------------------------------------------------------------
+#
+# Every check here is one that would otherwise surface later as something
+# worse: a file the parser cannot read stops nothing but is useless; a plate
+# with no registered run would stop the whole pipeline (run.build refuses to
+# guess a plate's model); an exact repeat of a loaded read would collide with
+# it in plate_reads. All of them are refused while the person holding the
+# file is still at the screen.
+
+_UPLOAD_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.txt$")
+
+
+def validate_upload(*, filename: object, content: bytes, initials: object,
+                    full_name: object = "", note: object = "",
+                    registered_barcodes: list[str],
+                    plates_with_data: list[str],
+                    loaded_reads: list[tuple[str, str]],
+                    packet_filenames: list[str],
+                    active_uploads: dict[str, dict],
+                    max_bytes: int) -> Result:
+    """Check an uploaded reader export before anything is saved.
+
+    `loaded_reads` is [(plate_barcode, str(read_time)), ...] for every read in
+    the current build. `active_uploads` maps stored_as -> upload event.
+
+    `value` holds the ledger event under "event", the plates that already have
+    reader data under "rereads" (allowed, but the preview must say that the
+    new read will replace the old one as the one that counts), and the parsed
+    plates under "plates".
+    """
+    result = Result()
+    operator = validate_operator(initials, full_name)
+    result.problems.extend(operator.problems)
+
+    name = PurePath(str(filename or "").replace("\\", "/")).name
+    if not _UPLOAD_NAME_RE.fullmatch(name):
+        result.problem("file",
+                       f"{name or 'The file'!r} is not a usable file name. "
+                       f"Use a .txt reader export named with letters, digits, "
+                       f"'.', '_' or '-', for example LS9_20261110_0930.txt.")
+    elif name in packet_filenames:
+        result.problem("file",
+                       f"{name} is the name of an export that came with the "
+                       f"original data. Rename the file so the two cannot be "
+                       f"confused.")
+
+    size = len(content or b"")
+    if size == 0:
+        result.problem("file", "The file is empty.")
+        return result
+    if size > max_bytes:
+        result.problem("file",
+                       f"The file is {size / 1e6:.1f} MB. One reader export "
+                       f"is a few kilobytes, so this is not a single export. "
+                       f"Check you picked the right file.")
+        return result
+
+    try:
+        text = content.decode("utf-8")
+    except UnicodeDecodeError:
+        result.problem("file",
+                       "The file is not plain text. Upload the .txt file the "
+                       "reader exported, not a spreadsheet or a PDF.")
+        return result
+
+    sha = hashlib.sha256(content).hexdigest()
+    stored_as = f"{sha[:12]}/{name}"
+    if stored_as in active_uploads:
+        result.problem("file", f"This exact file is already uploaded and in "
+                               f"use ({name}).")
+    clashing = [s for s in active_uploads
+                if PurePath(s).name == name and s != stored_as]
+    if clashing:
+        result.problem("file",
+                       f"A different file named {name} is already uploaded "
+                       f"and in use. Withdraw that one first, or rename this "
+                       f"file.")
+
+    try:
+        reads = parse_reader.parse_text(text, name=name)
+    except parse_reader.ReaderParseError as exc:
+        result.problem("file", f"This does not read as a reader export: {exc}")
+        return result
+
+    loaded = set(loaded_reads)
+    rereads = []
+    for read in reads:
+        barcode = read.plate_barcode
+        if barcode not in registered_barcodes:
+            result.problem("file",
+                           f"{barcode} is not a registered plate run. Register "
+                           f"it first (Data entry → Register a plate run), "
+                           f"then upload the export.")
+        elif (barcode, str(read.read_time)) in loaded:
+            result.problem("file",
+                           f"{barcode} read at {read.read_time} is already "
+                           f"loaded. This file repeats a read the database "
+                           f"already has.")
+        elif barcode in plates_with_data:
+            rereads.append(barcode)
+        if read.plate_id_raw != barcode:
+            result.changes.append(Change("plate_id", read.plate_id_raw,
+                                         barcode))
+
+    note_text = str(note or "").strip()
+    who = operator.value.get("operator", "?") if operator.ok else "?"
+    if result.ok:
+        result.value = {
+            "event": {
+                "event": "upload_export", "file": name,
+                "stored_as": stored_as, "sha256": sha, "bytes": size,
+                "plates": [r.plate_barcode for r in reads],
+                "read_times": [str(r.read_time) for r in reads],
+                "reason": (f"reader export uploaded by {who}"
+                           + (f" — {note_text}" if note_text else "")),
+                "notes": note_text, **operator.value,
+            },
+            "rereads": rereads,
+            "plates": reads,
+        }
+    return result
+
+
+def validate_withdrawal(*, stored_as: object, reason: object,
+                        initials: object, full_name: object = "",
+                        active_uploads: dict[str, dict]) -> Result:
+    """Stop an uploaded export from counting. The file itself is kept.
+
+    Undoing an upload is a judgment, so like restoring a well it needs a
+    person and a reason.
+    """
+    result = Result()
+    operator = validate_operator(initials, full_name)
+    result.problems.extend(operator.problems)
+
+    key = str(stored_as or "").strip()
+    if key not in active_uploads:
+        result.problem("file", f"{key or 'That file'} is not an upload in "
+                               f"use, so there is nothing to withdraw.")
+    reason_text = _validate_reason(result, reason, action="withdraw",
+                                   subject="an upload")
+    if result.ok:
+        upload = active_uploads[key]
+        result.value = {
+            "event": "withdraw_export", "stored_as": key,
+            "file": upload.get("file"), "plates": upload.get("plates", []),
+            "reason": reason_text, **operator.value,
+        }
+    return result
+
+
+# --------------------------------------------------------------------------
+# flagging wells: doubt recorded, nothing dropped
+# --------------------------------------------------------------------------
+#
+# A flag is for the well a scientist is not sure about but is not prepared to
+# exclude. Without it, that doubt goes unrecorded. Same rules as a batch of
+# exclusions -- a person, a reason, all or nothing -- but nothing downstream
+# changes: the well stays in normalization, QC and every fit.
+
+def _flag_one(*, event: str, plate_barcode: object, well: object,
+              reason: object, initials: object, full_name: object,
+              known_plates: list[str], wells_on_plate: list[str] | None,
+              currently_flagged: list[str]) -> Result:
+    result = Result()
+    operator = validate_operator(initials, full_name)
+    result.problems.extend(operator.problems)
+
+    barcode = _canonicalize(result, "plate_barcode", plate_barcode,
+                            canonical_plate, "plate barcode")
+    if barcode and known_plates and barcode not in known_plates:
+        result.problem("plate_barcode",
+                       f"{barcode} has no reader data in the database.")
+
+    parsed = parse_well(well)
+    well_id = None
+    if parsed is None:
+        result.problem("well", f"{str(well).strip()!r} is not a well on a "
+                               f"384-well plate.")
+    else:
+        well_id = f"{parsed[0]}{parsed[1]}"
+        if wells_on_plate and well_id not in wells_on_plate:
+            result.problem("well", f"{well_id} is not a well on {barcode}.")
+        elif event == "flag_well" and well_id in currently_flagged:
+            result.problem("well", f"{well_id} on {barcode} is already "
+                                   f"flagged.")
+        elif event == "unflag_well" and well_id not in currently_flagged:
+            result.problem("well", f"{well_id} on {barcode} is not flagged, "
+                                   f"so there is no flag to clear.")
+
+    reason_text = _validate_reason(
+        result, reason, action="flag" if event == "flag_well" else "clear "
+        "the flag on", subject="a well")
+    if result.ok:
+        result.value = {"event": event, "plate_barcode": barcode,
+                        "well": well_id, "reason": reason_text,
+                        **operator.value}
+    return result
+
+
+def validate_flags(*, plate_barcode: object, wells: list, reason: object,
+                   initials: object, full_name: object = "",
+                   known_plates: list[str], wells_on_plate: list[str],
+                   currently_flagged: list[str],
+                   batch_id: str | None = None) -> Result:
+    """Flag one or more wells on one plate. `value` is {"events": [...]}."""
+    result = Result()
+    wells = _unique([w for w in (wells or []) if str(w).strip()])
+    if not wells:
+        result.problem("well", "Pick at least one well to flag.")
+        return result
+    events = []
+    for well in wells:
+        one = _flag_one(event="flag_well", plate_barcode=plate_barcode,
+                        well=well, reason=reason, initials=initials,
+                        full_name=full_name, known_plates=known_plates,
+                        wells_on_plate=wells_on_plate,
+                        currently_flagged=currently_flagged)
+        _merge(result, one, str(well).strip())
+        if one.ok:
+            events.append(one.value)
+    if result.ok:
+        if len(events) > 1 and batch_id:
+            events = [{**e, "batch_id": batch_id} for e in events]
+        result.value = {"events": events}
+    return result
+
+
+def validate_unflags(*, items: list[tuple[str, str]], reason: object,
+                     initials: object, full_name: object = "",
+                     known_plates: list[str],
+                     currently_flagged: dict[str, list[str]],
+                     batch_id: str | None = None) -> Result:
+    """Clear flags on one or more wells, possibly across plates."""
+    result = Result()
+    items = _unique([(str(p), str(w)) for p, w in (items or [])])
+    if not items:
+        result.problem("well", "Pick at least one flagged well.")
+        return result
+    events = []
+    for plate, well in items:
+        one = _flag_one(event="unflag_well", plate_barcode=plate, well=well,
+                        reason=reason, initials=initials,
+                        full_name=full_name, known_plates=known_plates,
+                        wells_on_plate=None,
+                        currently_flagged=currently_flagged.get(plate, []))
+        _merge(result, one, f"{plate} {well}")
+        if one.ok:
+            events.append(one.value)
+    if result.ok:
+        if len(events) > 1 and batch_id:
+            events = [{**e, "batch_id": batch_id} for e in events]
+        result.value = {"events": events}
     return result

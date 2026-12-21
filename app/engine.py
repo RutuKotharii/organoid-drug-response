@@ -23,19 +23,44 @@ import logging
 
 from pipeline import database, logging_setup, run
 
+log = logging.getLogger("app.engine")
 _configured = False
 
 
 def _ensure_logging() -> None:
     global _configured
     if not _configured:
-        logging_setup.configure(level=logging.INFO)
+        # Append, not overwrite: opening the app must not wipe the log of
+        # the last pipeline run. Real builds below start a fresh file.
+        logging_setup.configure(level=logging.INFO, file_mode="a")
         _configured = True
 
 
-def build(extra_exclusions=None):
+def preview_context():
+    """Everything a preview does -- parsing an upload, two builds -- is
+    hypothetical, so its log lines are dropped (see logging_setup)."""
     _ensure_logging()
-    return run.build(extra_exclusions=extra_exclusions)
+    return logging_setup.run_context("preview")
+
+
+def build(extra_exclusions=None, extra_upload_events=None, staged_files=None):
+    """A preview build: computed, compared, thrown away."""
+    with preview_context():
+        built = run.build(extra_exclusions=extra_exclusions,
+                          extra_upload_events=extra_upload_events,
+                          staged_files=staged_files)
+        candidates = list(extra_exclusions or []) + list(extra_upload_events or [])
+        if candidates:
+            log.info("preview computed; nothing applied", extra={
+                "preview_summary": True, "event": "preview",
+                "edits": len(candidates),
+                "kinds": sorted({c.get("event", "?") for c in candidates}),
+                "plates": sorted({p for c in candidates
+                                  for p in ([c["plate_barcode"]]
+                                            if c.get("plate_barcode")
+                                            else c.get("plates", []))}),
+                "operator": candidates[0].get("operator")})
+    return built
 
 
 def commit(built) -> dict:
@@ -49,8 +74,17 @@ def commit(built) -> dict:
 
 
 def rebuild() -> dict:
-    """Full pipeline, written to the database. What the CLI does."""
-    return commit(build())
+    """Full pipeline, written to the database. What the CLI does.
+
+    A real build, so it starts the log afresh: afterwards the log describes
+    the database as it now stands, exactly as after `docker compose run
+    pipeline`.
+    """
+    _ensure_logging()
+    logging_setup.start_new_log()
+    with logging_setup.run_context("app_rebuild"):
+        log.info("pipeline started", extra={"stage": "start"})
+        return commit(run.build())
 
 
 def _curve_values(built) -> dict:

@@ -235,6 +235,26 @@ app:
       confirm the problem, so nothing was excluded
     ledger_record_refused: >-
       a manual edit could not be applied and was skipped; see the audit trail
+    upload_missing: >-
+      an uploaded reader export is recorded in the audit trail but its file
+      is no longer on disk, so its plates were not loaded
+    upload_checksum_mismatch: >-
+      an uploaded reader export was changed on disk after it was uploaded, so
+      it was not loaded; upload the corrected file instead
+    upload_unreadable: >-
+      an uploaded reader export could not be read, so its plates were not
+      loaded
+    upload_duplicate_read: >-
+      an uploaded reader export repeats a plate read that is already loaded,
+      so the copy was ignored
+    upload_unregistered_plate: >-
+      an uploaded reader export contains a plate with no registered run, so
+      that plate was not loaded; register the run, then rebuild
+
+  # Uploaded reader exports larger than this are refused before parsing. A
+  # LumiScan export in this packet is 5.5-9 KB for two or three plates; 5 MB
+  # is hundreds of plates' worth, so a file that size is the wrong file.
+  upload_max_bytes: 5242880
 
   # Which genotype each targeted compound is meant to act on. Used only to
   # highlight the matched model in the cross-model view -- a sanity check a

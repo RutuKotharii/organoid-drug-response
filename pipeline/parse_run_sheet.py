@@ -77,7 +77,7 @@ def _resolve_date(raw: str, *, reference: date | None) -> ParsedDate:
 
     match = SLASHED.match(raw)
     if not match:
-        log.warning("unrecognised date format raw=%r", raw)
+        log.warning("unrecognised date format", extra={"raw": raw})
         return ParsedDate(raw, None, True, "unrecognised format")
 
     first, second, year = int(match.group(1)), int(match.group(2)), int(match.group(3))
@@ -129,8 +129,10 @@ def parse(path=RUN_SHEET,
     runs: list[PlateRun] = []
     corrections: list[Correction] = []
 
+    rows_in = 0
     with open(path, newline="", encoding="utf-8") as handle:
         for lineno, row in enumerate(csv.DictReader(handle), start=2):
+            rows_in += 1
             raw_barcode = row["Plate Barcode"]
             barcode = config.canonical_plate(raw_barcode)
             if barcode != raw_barcode:
@@ -272,10 +274,10 @@ def parse(path=RUN_SHEET,
                         citation=f"{path.name}:{lineno}",
                         requires_confirmation=True,
                     ))
-                    log.warning(
-                        "ambiguous date plate=%s field=%s raw=%r basis=%s",
-                        barcode, label, parsed.raw, parsed.basis,
-                    )
+                    log.warning("ambiguous date", extra={
+                        "file": path.name, "line": lineno, "plate": barcode,
+                        "field": label, "raw": parsed.raw,
+                        "basis": parsed.basis})
 
             # --- status: a discarded run must really have no data ---
             status = "registered"
@@ -349,9 +351,9 @@ def parse(path=RUN_SHEET,
                 status=status, source_line=lineno, flags=flags,
             ))
 
-    log.info(
-        "parsed run sheet runs=%d corrections=%d discarded=%d",
-        len(runs), len(corrections),
-        sum(1 for r in runs if r.status == "discarded"),
-    )
+    log.info("input file processed", extra={
+        "event": "input_file", "file": path.name, "kind": "run_sheet",
+        "rows_in": rows_in, "runs_out": len(runs),
+        "corrections_out": len(corrections),
+        "discarded": sum(1 for r in runs if r.status == "discarded")})
     return runs, corrections

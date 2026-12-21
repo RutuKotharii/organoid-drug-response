@@ -82,7 +82,7 @@ class PlateRead:
         return sum(1 for w in self.wells if w.token)
 
 
-def _parse_read_time(raw: str) -> datetime | None:
+def _parse_read_time(raw: str, *, file: str = "") -> datetime | None:
     """Instrument timestamps are MM/DD/YYYY HH:MM:SS.
 
     This is the one date in the packet typed by a machine rather than a
@@ -94,7 +94,7 @@ def _parse_read_time(raw: str) -> datetime | None:
             return datetime.strptime(raw.strip(), fmt)
         except ValueError:
             continue
-    log.warning("unparseable read time %r", raw)
+    log.warning("unparseable read time", extra={"file": file, "raw": raw})
     return None
 
 
@@ -120,10 +120,8 @@ def _parse_well_value(raw: str, *, plate: str, well: str) -> WellRead:
             f"Add it to config/mappings.yaml under 'reader.tokens'."
         )
     spec = tokens[raw]
-    log.info(
-        "token well plate=%s well=%s token=%s meaning=%s",
-        plate, well, raw, spec["meaning"],
-    )
+    log.info("token well", extra={"plate": plate, "well": well,
+                                  "token": raw, "meaning": spec["meaning"]})
     return WellRead(
         well_row=row_letter,
         well_col=int(col),
@@ -136,7 +134,17 @@ def _parse_well_value(raw: str, *, plate: str, well: str) -> WellRead:
 
 def parse_file(path: Path) -> list[PlateRead]:
     """Parse one reader session file into its plates."""
-    text = path.read_text(encoding="utf-8")
+    return parse_text(path.read_text(encoding="utf-8"), name=path.name)
+
+
+def parse_text(text: str, *, name: str) -> list[PlateRead]:
+    """Parse the contents of one reader session file.
+
+    Split from parse_file so an upload can be checked by exactly this parser
+    before anything is written to disk. `name` stands in for the file name
+    in every message and in `source_file`.
+    """
+    path = Path(name)
     lines = text.splitlines()
 
     expected_rows = config.load()["reader"]["grid_rows"]
@@ -194,11 +202,10 @@ def parse_file(path: Path) -> list[PlateRead]:
                     f"{expected_rows * expected_cols}"
                 )
             plates.append(current)
-            log.info(
-                "parsed plate file=%s plate=%s wells=%d tokens=%d temp=%s",
-                path.name, current.plate_barcode, len(current.wells),
-                current.n_tokens, current.chamber_temp_c,
-            )
+            log.info("parsed plate", extra={
+                "file": path.name, "plate": current.plate_barcode,
+                "wells": len(current.wells), "tokens": current.n_tokens,
+                "chamber_temp_c": current.chamber_temp_c})
             current = None
             continue
 
@@ -255,13 +262,12 @@ def parse_file(path: Path) -> list[PlateRead]:
                 current.plate_id_raw = value
                 current.plate_barcode = config.canonical_plate(value)
                 if current.plate_barcode != value:
-                    log.info(
-                        "canonicalized plate barcode raw=%r canonical=%s file=%s",
-                        value, current.plate_barcode, path.name,
-                    )
+                    log.info("canonicalized plate barcode", extra={
+                        "file": path.name, "raw": value,
+                        "plate": current.plate_barcode})
             elif key == "Read Time":
                 current.read_time_raw = value
-                current.read_time = _parse_read_time(value)
+                current.read_time = _parse_read_time(value, file=path.name)
             elif key == "Chamber Temp (C)":
                 current.chamber_temp_c = _as_float(value)
             elif key == "Protocol":
@@ -281,6 +287,11 @@ def parse_file(path: Path) -> list[PlateRead]:
     if not plates:
         raise ReaderParseError(f"{path.name}: no plates found")
 
+    log.info("input file processed", extra={
+        "event": "input_file", "file": path.name, "kind": "reader_export",
+        "lines_in": len(lines), "plates_out": len(plates),
+        "wells_out": sum(len(p.wells) for p in plates),
+        "plates": [p.plate_barcode for p in plates]})
     return plates
 
 
@@ -288,8 +299,8 @@ def parse_directory(folder: Path) -> list[PlateRead]:
     """Parse every *.txt export in a folder, in a stable order."""
     plates: list[PlateRead] = []
     files = sorted(folder.glob("*.txt"))
-    log.info("reading exports folder=%s files=%d", folder, len(files))
+    log.info("reading reader exports", extra={"folder": str(folder),
+                                              "files": len(files)})
     for path in files:
         plates.extend(parse_file(path))
-    log.info("parsed exports files=%d plates=%d", len(files), len(plates))
     return plates
