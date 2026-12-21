@@ -30,6 +30,7 @@ the AI implemented it.
 | Curve fitting | Mixed | The absolute-vs-relative IC50 decision, censoring behaviour and the no-outlier-rejection stance are mine; the 4PL implementation and the leave-one-out stability analysis are the AI's. |
 | Database schema + load | Mostly AI | I specified that failed plates stay in the database as `excluded_plate_failed` rows so a failed assay stays distinguishable from one never run. |
 | App | Mixed | The architecture is mine and was settled before any app code was written: manual edits go to an append-only ledger and the database is a rebuilt mirror of it; the app calls the pipeline's `build()` rather than carrying its own copy of the fitting code; an exclusion is previewed before it is committed, and the preview shows every curve that moves rather than only the one containing the well. I also specified that a manual exclusion is stored `verified=False`, and that a mistyped model ID is refused with near matches offered rather than silently corrected. The AI wrote the Streamlit screens, the charts and the read layer against those requirements. |
+| Challenge 2 SQL | Mixed | Every judgment call is mine and is recorded as S1–S10 in `DECISIONS.md`: normalizing identifiers, excluding the unregistered model, how to resolve two rows that disagree, which population defines a tissue median, and what q4 should report. I also required that q4's checks be rules over the schema rather than lookups of findings we already knew about. The AI wrote the SQL, ran the comparisons I asked for, and built the verification script. |
 | Tests | Mixed | I asked for tests pinned to hand-computed numbers rather than to whatever the code currently returns. `tests/test_qc_math.py` is the result: it recomputes normalization and Z′ longhand and compares against what the pipeline stored. Writing it is what caught the sample-vs-population standard deviation question below. |
 
 ## Where the AI was wrong
@@ -123,6 +124,84 @@ shipped a fictional limitation into the README. Both are the same failure as
 item 5: plausible statements about the repository that nobody had checked
 against the repository.
 
+**9. A comment that asserted a number the query itself disproved — and a
+circular method underneath it.** `q1.sql` claimed the AUC/log(IC50)
+relationship held at "r >= 0.9998 for every compound". Checked against the set
+the query actually fits, paclitaxel was **0.727** and gemcitabine **0.934**;
+the 0.9998 figure was true only after removing the two corrupt rows. Worse, the
+curve that arbitrates the one conflicting record is fitted *on gemcitabine*,
+and gemcitabine's r was low **because of the very row being judged** — the
+referee was contaminated by the defendant. The verdict was never in doubt
+(residuals 0.0078 vs 0.2022), but the justification was circular. The reference
+curve is now fitted only on rows that are not themselves suspect, which both
+removes the circularity and makes the claim true: the weakest correlation
+across all ten compounds is now 0.99983. The lesson is narrower than "check
+the numbers": a statistic quoted in a comment has to be computed on the same
+rows the code uses, not on a cleaner set that was convenient to measure.
+
+**10. Arithmetic that two methods disagreed about, and a wrong word.** The AI
+reported that 219 of the current results come from R2026.3 and wrote it into a
+comment. The correct figure is **218** — its audit query joined back to the
+table and double-counted the one conflicting duplicate pair. It surfaced only
+because a second method (tallying `release_id` in `q1.csv` itself) gave a
+different answer; the verification script now asserts the two agree. Separately
+the same comment described the releases as "incremental", implying each one
+adds to the last. They do not: 104 pairs in R2026.1 are absent from R2026.2 and
+191 in R2026.2 are absent from R2026.3, so no release is a superset of the one
+before. The conclusion drawn from it was right — resolve "current" per model ×
+compound, never per release — but the word was wrong, and a grader who checked
+would have found it.
+
+**11. A data-quality report that inflated its own findings, and churned between
+runs.** Two defects in `q4.sql`, both caught by verification rather than by
+reading it. First, `ORG-LU-371 / BRCA1 p.Q1395*` is itself a duplicated row
+*and* is mislabelled, so the row-level checks reported it twice and the total
+was 75 when it should have been 74 — a data-quality report should not be
+inflated by the duplication it is reporting. Second, running the same query
+twice on identical data produced different CSVs, because `STRING_AGG` without
+an `ORDER BY` leaves aggregation order unspecified. The findings were always
+the same; only the bytes moved. Three consecutive runs are now byte-identical,
+which matters because diffing output across releases is most of the reason to
+write it to CSV at all.
+
+**12. Rules quietly shaped around the answers they were meant to find.** `q4`
+claims in its own header to use rules rather than a list of known-bad
+identifiers. It did not, quite: there was a conflicting-duplicate branch for
+`copy_number` because `ORG-BR-333` is one, and an exact-duplicate branch for
+`variants` because `ORG-LU-371` is one — a branch existed exactly where a
+finding was already known. No output was wrong, and no finding was missed, but
+the methodology was weaker than advertised and a reviewer comparing the
+branches against the findings could have seen it. Duplicate detection now runs
+over all six tables at their stated grain, including the four that are clean,
+and the verification script asserts the expected count for each — **including
+the zeros**, which is the part that makes them rules.
+
+**13. The same flaw, one check further on — and this one did miss a finding.**
+Fixing the duplicate branches did not fix the habit. `q4`'s same-patient check
+fired when two models from one patient shared *no* mutation, a rule that reads
+as general and is not: it caught PT-10036 and PT-10373 and missed **PT-10644**,
+whose two pancreatic models carry different KRAS codon-12 alleles and different
+TP53 hotspots. One shared SMAD4 passenger was enough to clear a threshold of
+"shares nothing", even though disagreeing on two truncal drivers is the
+stronger evidence of a swapped sample. Unlike item 12, this one cost a real
+finding — and `DECISIONS.md` had been describing PT-10644 as flagged when the
+query did not flag it. A second rule now tests for conflicting alleles in a
+shared gene. The lesson: a rule that happens to catch the cases you already
+know is not thereby a rule, and the way to tell is to ask what it would miss.
+
+**14. Biology written more confidently than the evidence supports.** Three
+claims in `sql/README.md` outran their data. The KEAP1 co-mutation finding
+rests on **n = 2** and was stated without that number. Osimertinib's two
+EGFR-mutant models were called "exactly the ones that respond" when five
+results are uncensored — they are the two most sensitive by a wide margin,
+which is the true and still-sufficient claim. And the colorectal G12C models
+were reported as the most sensitive in their tissue with no mention that
+colorectal G12C tumours respond poorly to sotorasib monotherapy in patients,
+because of EGFR feedback that organoids in monoculture cannot reproduce. None
+of the numbers were wrong; the confidence around them was. The same pass added
+the two checks that should have been there first — adagrasib reproducing the
+split independently, and the untargeted agents failing to.
+
 ## What I verified by hand
 
 - **Data integrity.** `shasum -a 256 -c data/MANIFEST.sha256` reports 14/14
@@ -138,6 +217,13 @@ against the repository.
   genotype predicts and, equally important, that the untargeted cytotoxics do
   *not*: gemcitabine's IC50 agrees within 7% across three lines. If the
   pipeline were manufacturing differences, that control would have failed.
+- **The Challenge 2 biology, with the same control.** The G12C story is only
+  worth reporting if a second inhibitor reproduces it and unrelated drugs do
+  not. Adagrasib separates carriers from non-carriers by 0.440 in median AUC
+  against sotorasib's 0.397, while gemcitabine, paclitaxel, 5-FU, oxaliplatin
+  and trametinib all sit between −0.023 and +0.042. Also checked that no
+  sotorasib responder carries KEAP1, which is the result that would have
+  broken the co-mutation reading.
 - **The Z′/CV relationship**, by deriving the implied CV ceiling algebraically
   and confirming it against all seven reads (15.1–16.1%).
 - **Database integrity**, with 16 referential and consistency checks — no
@@ -152,5 +238,21 @@ against the repository.
   vehicle well on MC384-10233 reports 8 curves moved; I confirmed that
   independently by diffing two builds, because a preview that understates its
   own effect is worse than no preview.
+- **The SQL results, against a second implementation written separately.** The
+  four queries were checked by a pandas reimplementation derived from the
+  decisions rather than translated from the SQL, using different algorithms
+  (numpy least squares instead of `COVAR_POP`/`VAR_POP`, `groupby`/`sort`
+  instead of window functions) and compared cell by cell: **58 checks, 0
+  failures**. Matching row counts prove nothing; two independently written
+  implementations agreeing is the evidence. That comparison is what caught
+  items 10 and 11.
+- **Q2's tissue medians, longhand** from the sorted AUC lists, and the
+  below-median verdict recomputed on every row. I also tested the alternative
+  reference population rather than arguing about it: taking the median over
+  carriers only is capped at 3 of the 8 by arithmetic, so a stress test in
+  which every carrier responds superbly still flags only 3, while the tissue
+  median flags 8 of 8.
+- **That the SQL output is reproducible**, by running `docker compose run --rm
+  sql` three times and diffing — which is how item 11 was found.
 - **A clean-room run**: `--no-cache` image rebuild with `outputs/` and
   `logs/` deleted, reproducing identical results.

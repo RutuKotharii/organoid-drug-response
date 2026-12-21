@@ -428,6 +428,27 @@ pipeline has since excluded it for a reason of its own -- the pipeline does not
 crash and does not silently drop it. It raises a flag, says so in the run
 summary, and continues.
 
+## Challenge 2: the genomics SQL
+
+`docker compose run --rm sql` runs `sql/q1.sql` .. `q4.sql` against
+`data/genomics.duckdb` (read-only) and writes `outputs/sql/q<N>.csv`.
+**`sql/README.md` is the write-up**: what each result means, the
+DuckDB-vs-BigQuery differences, and how the tables would be partitioned and
+clustered in BigQuery.
+
+| Query | Rows | Answers |
+|---|---|---|
+| q1 | 511 | the current record per model x compound |
+| q2 | 8 | KRAS G12C carriers vs their tissue's median sotorasib AUC |
+| q3 | 10 | models tested, censored IC50s and median AUC per compound |
+| q4 | 79 | data-quality findings from 17 rule-based checks |
+
+That database declares no primary or foreign keys, so every relationship is
+implied by column names alone -- which is where most of its problems come
+from. The judgment calls are **S1-S10** in `DECISIONS.md`; the headline ones
+are that lower-cased model IDs carry some models' newest data, that one model
+has results but no registry entry, and that two rows in one release disagree.
+
 ## Figures
 
 `docker compose run --rm --entrypoint python pipeline -m pipeline.figures`
@@ -513,4 +534,6 @@ diagnostic rather than used to exclude anything. See **D17**.
 - `logs/pipeline.jsonl` -- structured log (see **The log** above);
   verification checks publish the numbers their verdicts rest on, so the
   arithmetic can be redone
+- `sql/README.md` -- the Challenge 2 queries: results, dialect differences,
+  and BigQuery partitioning
 - `AI_USAGE.md` -- how AI tools were used

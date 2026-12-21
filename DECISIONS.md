@@ -38,6 +38,11 @@ Twenty data decisions and eighteen design decisions. The one-line version:
 | **D19** | Insert by column name, never positionally | names matched, order did not — values were misaligned |
 | **D20** | AUC integrates observed medians; it ranks models, not compounds | range-normalised: olaparib to 30 µM vs osimertinib to 1 µM |
 
+**S1–S10** cover Challenge 2's SQL: identifier normalization, which models
+count, how duplicate and conflicting records are resolved, which population
+defines a tissue median, portability to BigQuery, and reproducible output.
+They are listed in their own section below.
+
 Design decisions **A1–A5** cover the stack, the read-only data mount, parsing
 the layouts twice and cross-checking, JSON Lines logging, and the explicit
 4PL fit. **A6–A13** cover the app: the ledger that outlives the database,
@@ -959,6 +964,211 @@ screen it lived on.
 
 ---
 
+## SQL decisions (Challenge 2)
+
+`data/genomics.duckdb` is independent of the Challenge 1 plates. Findings came
+from `exploration/explore_genomics.py`, a read-only script that infers problems
+from the data rather than hardcoding known-bad identifiers — **26 findings**
+(20 ERROR, 4 WARN, 2 INFO). Reproduce with
+`docker compose run --rm sql python exploration/explore_genomics.py`.
+
+The database declares **zero primary or foreign keys**, so every relationship
+is implied by column names alone. That is the root of most of what follows.
+
+| # | Decision | Verified by |
+|---|---|---|
+| **S1** | Normalize every `model_id` with `UPPER(TRIM())` before any join | `org-cr-207` holds all 8 of that model's newest records; `org-pa-128` holds its KRAS G12C |
+| **S2** | Only registered models count; `ORG-LU-999` is reported, not analysed | 2 drug results, no row in `models`, no tissue, no genomics |
+| **S3** | Collapse byte-identical duplicate rows | 3 pairs in `drug_response`, 1 in `variants` |
+| **S4** | Arbitrate conflicting rows with a reference curve fitted on unsuspect rows | ORG-LU-348: same IC50, AUC 0.356 vs 0.566; curve predicts 0.3557 |
+| **S5** | Null the impossible field, keep the row | ORG-LU-537 oxaliplatin IC50 −0.5 µM, AUC 0.562 valid |
+| **S6** | Q2's tissue median is taken over all models of the tissue | carriers-only is capped at 3 of 8 by arithmetic, whatever the drug does |
+| **S7** | Q3 counts and medians come from current records, one value per model | row counts give sotorasib 58 "censored" against 52 models |
+| **S8** | Q4's duplicate rules run over every table, including the clean ones | checking the zeros is what makes them rules, not a lookup |
+
+### S1: Identifiers differ only by case, and the lower-cased ones carry the newest data
+
+- **Decision:** `UPPER(TRIM(model_id))` everywhere before joining or grouping.
+- **Evidence it is the same organoid, not a different one:** ORG-CR-207's
+  lower-cased R2026.3 rows continue its own series smoothly (olaparib 0.797 →
+  0.799 → 0.803) and repeat an IC50 exactly (5-FU 26.08 in both R2026.2 and
+  R2026.3). ORG-PA-128's lower-cased variant rows say KRAS G12C, and its
+  upper-cased drug rows show it responding to *both* G12C inhibitors
+  (sotorasib 0.398, adagrasib 0.379) — genotype and phenotype agree.
+- **Why a rule and not a fix list:** a `CASE WHEN model_id = 'org-cr-207'`
+  mapping would handle these two and miss the next one. Normalizing also
+  catches whitespace, which this data does not yet have.
+- **Checked for collisions:** upper-casing merges no two distinct models and
+  creates no new duplicate key.
+- **Cost:** wrapping a join key in a function defeats clustering in BigQuery.
+  At production scale you clean identifiers once at load, not per query.
+
+### S2: Results exist for a model that is not in the registry
+
+- **Decision:** `ORG-LU-999` is excluded from q1, q2 and q3, and reported in q4.
+- **Why:** it has no tissue, so it cannot be compared against a tissue median,
+  and no genomics, so it cannot be classified as a carrier. Counting it as a
+  "model" in q3 would mean counting something the lab's own registry does not
+  recognise.
+- **What is lost:** its sotorasib AUC of 0.380 is the most sensitive result in
+  the database. If it is a real unregistered model, that is a genuine finding
+  being set aside. It appears only in R2026.2 and was never re-released, and
+  "999" reads like a placeholder, but none of that is conclusive.
+- **Trade-off:** one rule — *only registered models count* — applied identically
+  in all three queries, at the price of discarding two possibly-real results.
+
+### S3: Some rows are stored twice
+
+- **Decision:** `SELECT DISTINCT` over the normalized columns, before ranking.
+- **Evidence:** ORG-BR-836/alpelisib/R2026.3, ORG-OV-176/5-FU/R2026.2 and
+  ORG-LU-631/alpelisib/R2026.1 each appear twice with identical values. The
+  first two are current records, so without this q1 returns two rows for one
+  pair and q3 double-weights those models in the median.
+- **Why it is safe:** the rows are indistinguishable in every column. Nothing
+  is chosen and nothing is lost.
+
+### S4: Two rows in one release disagree, and one of them is identifiable
+
+- **Decision:** keep the row whose AUC matches what the reference curve
+  predicts for that row's IC50. For ORG-LU-348/gemcitabine/R2026.3 that is
+  **0.356**, not 0.566.
+- **Evidence, four independent lines:** both rows carry the *same* IC50
+  (0.01834), so at least one AUC does not belong to it; the curve predicts
+  0.3557 and the candidates sit 0.0003 and 0.2103 away; for 0.566 to be right
+  the IC50 would have to be ≈0.12 µM, seven times what is stored; and the
+  model's own history (0.310 → 0.289) fits 0.356, while 0.566 would be a jump
+  of +0.277 when only 3 of 209 release-to-release changes exceed 0.15.
+- **The curve is fitted only on rows that are not themselves suspect** — valid
+  AUC, not part of a conflicting duplicate. This was a correction: fitted on
+  everything, gemcitabine's r is 0.934, dragged down by the very row being
+  judged. On the screened reference set the weakest correlation across all ten
+  compounds is r = 0.99983.
+- **What this does not claim:** the two rows share an IC50, so the
+  discriminator is the population curve, not anything internal to the row.
+- **Why not quarantine it:** nulling the AUC (keeping the pair but excluding it
+  from the median) is the defensible alternative and costs almost nothing here
+  — gemcitabine's median moves 0.4500 vs 0.4510. Refusing to choose when four
+  independent checks agree discards information rather than protecting against
+  anything.
+- **Alternative considered and rejected:** letting `ROW_NUMBER()` pick
+  arbitrarily. With no tiebreak the output is non-deterministic — `q1.csv`
+  would differ between runs on identical data — and the conflict would be
+  invisible.
+
+### S5: An impossible value reaches a current record
+
+- **Decision:** null the offending field; keep the row and its valid fields.
+- **Evidence:** ORG-LU-537/oxaliplatin's current record has IC50 = −0.5 µM. A
+  concentration cannot be negative. Its AUC of 0.562 implies ≈3.5 µM, sitting
+  between its March (4.203) and June (2.708) measurements, so the AUC behaves
+  like a real measurement and only the IC50 field is corrupt.
+- **Why not drop the pair:** oxaliplatin would lose a model from q3 (51 → 50)
+  despite the model having been tested and having a valid AUC.
+- **Why not impute ≈3.5 µM:** that is a computed guess presented as a
+  measurement. q4 records both the raw −0.5 and the AUC-implied value, so the
+  lab knows what to refit; the results table does not carry an invented number.
+- **Why no `qc_note` column on q1:** the correction is recorded in q4 with the
+  raw value, and q1 stays a clean results table.
+
+### S6: Which models define "the median for their tissue"
+
+- **Decision:** every registered model of that tissue with a current sotorasib
+  result — 4 to 15 models per tissue.
+- **Why not carriers only:** it is self-referential. For *n* values the count
+  strictly below their own median is at most ⌊n/2⌋, so with 2 colorectal, 5
+  lung and 1 pancreatic carrier **at most 3 of the 8 could ever be flagged**,
+  no matter how well sotorasib works. The observed answer under that definition
+  is exactly 3. A stress test makes it concrete: give every carrier a superb
+  response (AUC 0.05–0.15) and the tissue-median definition flags 8 of 8 while
+  the carriers-only definition still flags 3. It also makes ORG-PA-128 — the
+  sole pancreatic carrier and the most sensitive pancreatic model in the
+  dataset — its own median, and therefore a non-responder.
+- **Sensitivity check:** the fair objection to the tissue median is that
+  carriers sit inside their own reference. Measured, that shifts each median by
+  ≤ 0.0025 against responder gaps of ≈0.4, and a non-carrier reference returns
+  **the same six models**. The result does not depend on the choice.
+- **One row per model:** ORG-LU-430 has G12C recorded twice (VAF 0.344 and
+  0.535); the model qualifies on its highest call, and q4 reports the
+  disagreement.
+
+### S7: What "tested" and "censored" mean in the summary
+
+- **Decision:** both come from the model's current record, one value per model.
+- **Why not "censored in any release":** 11 pairs changed censoring status
+  between releases, and 10 of them sit at AUC 0.74–0.81, right at the threshold
+  where a curve crosses or fails to cross 50% at the top dose. Counting those
+  as censored inflates the numbers with threshold noise. The eleventh,
+  ORG-CR-202/sotorasib, changed genuinely (0.84 censored → 0.41), and its own
+  adagrasib result agrees — counting its superseded March value would report a
+  G12C responder as resistant.
+- **Why median AUC rather than median IC50:** 248 of 722 rows carry a censored
+  IC50, which is the top tested dose rather than a measurement.
+- **Worth revisiting with more information:** averaging each model's AUC across
+  releases before taking the median would use all the data, and would be right
+  *if* releases are independent repeat experiments. Nothing in the packet says
+  whether they are re-runs or re-analyses of the same raw data, and if they are
+  re-analyses, averaging a corrected value with the value it corrected is
+  simply wrong. Left as current-record-only, and worth one question to the lab.
+
+### S8: Data-quality rules are written for the schema, not for the answers
+
+- **Decision:** duplicate detection runs over all six tables at their stated
+  grain — `drug_response`, `variants`, `models`, `copy_number`, `expression`,
+  `patients` — even though four of them are clean.
+- **Why:** the first version had a branch only where a finding was already
+  known: conflicting duplicates for `copy_number` because ORG-BR-333 is one,
+  exact duplicates for `variants` because ORG-LU-371 is one. No output was
+  wrong, but the rules had been shaped around the answers they were supposed to
+  discover, which is the thing the rule-based approach exists to avoid. The
+  verification script now asserts the expected count for every table including
+  the zeros.
+- **`models` earns its place** even at zero findings: a duplicate `model_id`
+  would silently fan out every join in q1–q3.
+- **The same mistake recurred in the same-patient check**, and was found the
+  same way. The original rule fired when two models from one patient shared
+  *no* mutation. That caught PT-10036 and PT-10373 but missed PT-10644, whose
+  two PDAC models carry different KRAS codon-12 alleles and different TP53
+  hotspots while sharing SMAD4 D351H — one shared passenger was enough to pass
+  a rule built around "shares nothing". Sharing a gene but not its allele is
+  the harder contradiction for truncal drivers, so
+  `same_patient_conflicting_allele` now tests for that directly, and the
+  zero-shared rule names each pair's diagnoses: PT-10036's two models are
+  adenocarcinoma and squamous, where independent primaries is an ordinary
+  explanation and the old blanket wording ("truncal drivers would normally
+  match") overstated the case.
+- **Tiers:** `breaks` (30 rows) distorts q1–q3; `error` (31) is an objective
+  defect those queries do not read; `review` (15) is biologically odd and needs
+  a human; `info` (3) is context, not a defect. `handled_in_queries` separates
+  the 30 findings the queries correct from the 49 that remain open.
+
+### S9: Portability was designed in, and one gap could not be closed
+
+- **Decision:** avoid every DuckDB-only construct the queries could do without,
+  and document the one that remains.
+- **Avoided:** `count_if`/`COUNTIF`, `regexp_matches`/`REGEXP_CONTAINS`,
+  tuple `IN (SELECT ...)`, `SELECT * EXCLUDE`, `to_json()`, and `REGR_SLOPE`
+  (replaced by `COVAR_POP`/`VAR_POP`, which both dialects have). `QUALIFY`
+  works in both and is kept.
+- **Not closable:** `median()`. BigQuery has no `MEDIAN`, DuckDB rejects
+  BigQuery's `PERCENTILE_CONT(x, 0.5) OVER ()`, and BigQuery has no
+  `WITHIN GROUP`. Two of four queries need a one-function edit.
+- **Verified equivalent:** the portable formulation was tested against the
+  original and returns identical results.
+
+### S10: The output has to be reproducible, and at first it was not
+
+- **Decision:** a deterministic `ORDER BY` in every file, and an `ORDER BY`
+  inside every `STRING_AGG`.
+- **Evidence:** before this, two consecutive runs on identical data produced
+  different `q4.csv` files. The findings were the same, but `STRING_AGG`
+  without `ORDER BY` leaves aggregation order unspecified, so detail strings
+  varied. Three consecutive runs are now byte-identical.
+- **Why it matters:** diffing output across releases is the main reason to
+  write these results to CSV at all, and it is useless if the file churns on
+  its own.
+
+---
+
 ## Problems found but not fixed
 
 | Problem | Where | Affects reported results? | What I'd do |
@@ -972,6 +1182,14 @@ screen it lived on.
 | ~~Change log rows out of chronological order~~ | — | — | **Reclassified — see D13.** I first called this cosmetic. It is not: it is a parsing trap, and the change log also governs whether a layout may be applied to a plate at all |
 | ORG-CR-013 is in the registry but was never plated in this batch | `model_registry.csv` | No | Nothing — not an error |
 | Humidity pan nearly empty (incubator 3); −80 freezer B alarm with *"temps fine, nothing moved"* | bench notes 11/2 and 11/5 | No | The humidity note is the likely cause of D10 and is recorded there. The freezer alarm is genuinely noise |
+| `ORG-LU-999` has two drug-response results and no row in `models` | `genomics.duckdb` | **Yes** — excluded from q1–q3 | Its sotorasib AUC 0.380 is the most sensitive in the database. Ask the lab whether it is an unregistered model or a placeholder. Cannot be resolved from the data: no tissue, no patient, no genomics, and it appears in one release only |
+| `ORG-BR-333` / ERBB2 is stored as both **15 / AMP** and **2 / NEUTRAL** | `genomics.duckdb` `copy_number` | No — q1–q3 do not read copy number | This decides that breast model's HER2 status, which is clinically decisive, so it is the highest-priority item on the q4 worklist despite not touching any reported number. Needs the source call re-pulled, not a tiebreak rule |
+| `PT-10644`'s two pancreatic models disagree on both truncal drivers (KRAS G12C+G12R vs G12V, TP53 Y220C vs R273H) while sharing SMAD4 D351H | `genomics.duckdb` `models` + `variants` | No | Two tumours from one patient normally share truncal drivers. Either a wrong `patient_id` or a sample mix-up. Reported as `review`; only the lab's records can settle it |
+| Eight release groups carry drug results **released before the model was established** | `genomics.duckdb` | No | Either `established_date` is wrong or an ID was reused. Reported, not corrected — guessing which field is wrong would be inventing provenance |
+| Eighteen `variant_class` labels contradict their own HGVS notation (every `*` filed as frameshift, every `fs` filed as nonsense) | `genomics.duckdb` `variants` | No — q1–q3 do not read `variant_class` | Systematic, so it is an annotation-pipeline bug rather than typing errors. Fix upstream; deriving the class from the notation in the query would paper over it |
+| `ORG-LU-430`'s KRAS G12C is recorded twice with **VAF 0.344 and 0.535** | `genomics.duckdb` `variants` | Slightly — q2 reports the higher call | Both are far above the 0.10 threshold so the verdict is unaffected, but a 1.6× disagreement for one mutation in one model means two sequencing runs or two pipeline versions. Needs the source VCFs |
+| VAF 1.3 (impossible), TPM −4.2 (impossible), 10 models with no variant rows, `ORG-OV-759` with no expression rows | `genomics.duckdb` | No | All reported by q4. The missing rows are the awkward ones: nothing distinguishes "sequenced, nothing found" from "never sequenced" |
+| My q4 checks were at first written only where a finding was known to exist | `sql/q4.sql` | No | **Fixed — see S8.** Duplicate detection now runs over all six tables including the four that are clean, and the verification script asserts the zeros |
 | My own exploration script reported two **false** prose-vs-plate-map mismatches (`Paclitaxel`/`PTX`, `5-Fluorouracil`/`5FU`) | `exploration/explore_data.py` | No — exploration only | The naive "first three characters match" heuristic is wrong because abbreviations are not prefixes. The pipeline uses the explicit alias table from D7 instead; the script is left unpolished as it is not a deliverable |
 
 ---
@@ -1011,7 +1229,17 @@ In priority order:
 6. **A plate-level reference control.** Nothing in this batch ties plates to a
    common baseline, so cross-plate comparisons rest on the assumption that
    vehicle wells are equivalent across plates.
-7. **Make the bench-note triage a gate.** Today it is advisory; it should block
+7. **Ask the lab three questions about `genomics.duckdb`** before trusting
+   q3's summary further: are releases independent repeat experiments or
+   re-analyses of the same raw data (S7 turns on this); what is `ORG-LU-999`;
+   and which ERBB2 call for `ORG-BR-333` is correct. None can be answered from
+   the data, and the first changes how the median should be computed.
+8. **Declare the keys.** The database has no primary or foreign keys at all, so
+   every integrity property q4 checks is one a constraint could have enforced
+   at write time. In BigQuery, which has no enforced constraints either, the
+   equivalent is an assertion step in the load job that fails the release
+   rather than publishing a table q4 then has to find the problems in.
+9. **Make the bench-note triage a gate.** Today it is advisory; it should block
    a release when a note matches a category that has no corresponding
    annotation, so an unread note cannot pass silently.
 

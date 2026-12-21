@@ -1,10 +1,20 @@
 """Challenge 2 runner: `docker compose run --rm sql`
 
-Executes every sql/q*.sql against data/genomics.duckdb and writes each result
-to outputs/sql/q<N>.csv.
+Executes every sql/q*.sql against data/genomics.duckdb in filename order and
+writes each result to outputs/sql/q<N>.csv. See sql/README.md for what each
+query answers and how its judgment calls were made.
 
-SCAFFOLD. The runner itself is real; there are no q*.sql files to run yet, so
-at this commit it reports that and exits cleanly.
+Two properties this runner depends on, both deliberate on the query side:
+
+* One statement per file. DuckDB returns only the last result set from a
+  multi-statement execute, so q4 unions its sixteen checks into one statement
+  rather than running them separately.
+* A deterministic ORDER BY in every file, and an ORDER BY inside every
+  STRING_AGG. Without them the CSVs differ between runs on identical data,
+  which would make diffing output across releases useless.
+
+The database is opened read-only: the packet must stay byte-identical, so
+`shasum -a 256 -c data/MANIFEST.sha256` still passes after a run.
 """
 
 import sys
@@ -23,8 +33,11 @@ def main() -> int:
 
     query_files = sorted((paths.ROOT / "sql").glob("q*.sql"))
     if not query_files:
-        print("no sql/q*.sql files yet (scaffold build); nothing to run")
-        return 0
+        # Not a valid state: the queries are deliverables and are baked into the
+        # image. Finding none means sql/ did not make it in, so fail loudly
+        # rather than exiting 0 and leaving outputs/sql/ silently empty.
+        print(f"no sql/q*.sql files found under {paths.ROOT / 'sql'}", file=sys.stderr)
+        return 1
 
     # read_only=True: the packet database must stay byte-identical.
     con = duckdb.connect(str(paths.GENOMICS_DB), read_only=True)
