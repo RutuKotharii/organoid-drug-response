@@ -1,0 +1,151 @@
+"""Preview and commit: the only two ways the app changes anything.
+
+PREVIEW runs the real pipeline with a candidate edit applied and throws the
+result away, so the analyst sees what their edit does to IC50, Emax, AUC and
+plate QC BEFORE anything is recorded. COMMIT appends to the ledger and
+rebuilds.
+
+Both call `pipeline.run.build()`. The app contains no normalization, no QC
+arithmetic and no curve fitting of its own -- which is what makes the preview
+trustworthy: it is not an estimate of what the rebuild will do, it is the
+rebuild, run early and discarded.
+
+A vehicle well is the case that justifies all of this. Excluding one moves the
+plate's 100% anchor, so it shifts EVERY curve on that plate, not just one. A
+preview that reasoned about "the affected curve" would report no change at
+all. This one compares the whole result set and reports whatever actually
+moved.
+"""
+
+from __future__ import annotations
+
+import logging
+
+from pipeline import database, logging_setup, run
+
+_configured = False
+
+
+def _ensure_logging() -> None:
+    global _configured
+    if not _configured:
+        logging_setup.configure(level=logging.INFO)
+        _configured = True
+
+
+def build(extra_exclusions=None):
+    _ensure_logging()
+    return run.build(extra_exclusions=extra_exclusions)
+
+
+def commit(built) -> dict:
+    """Write a built result set to the curated database."""
+    return database.load(
+        models=built.models, runs=built.runs, layouts=built.layouts,
+        plates=built.plates, qc_results=built.qc_results,
+        curves=built.curves, corrections=built.corrections,
+        flags=built.flags, replay=built.replay,
+    )
+
+
+def rebuild() -> dict:
+    """Full pipeline, written to the database. What the CLI does."""
+    return commit(build())
+
+
+def _curve_values(built) -> dict:
+    out = {}
+    for curve in built.curves:
+        out[(curve.model_id, curve.compound)] = {
+            "ic50_um": curve.ic50_um,
+            "ic50_qualifier": curve.ic50_qualifier,
+            "emax": curve.emax_viability_pct,
+            "auc": curve.auc,
+            "status": curve.fit_status,
+        }
+    return out
+
+
+def _qc_values(built) -> dict:
+    out = {}
+    for plate, result in built.qc_results:
+        key = (plate.plate_barcode, str(plate.read.read_time))
+        out[key] = {
+            "status": result.qc_status,
+            "z_prime": result.z_prime,
+            "vehicle_cv": result.vehicle_cv_pct,
+            "n_excluded": result.n_excluded_wells,
+        }
+    return out
+
+
+def _fmt(value, places=4) -> str:
+    if value is None:
+        return "—"
+    try:
+        return f"{float(value):.{places}g}"
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def diff(before, after) -> dict:
+    """What actually changed between two builds.
+
+    Returns only rows whose numbers moved. Reporting everything would bury
+    the consequence; reporting a guess at what should have moved would miss
+    the vehicle-well case entirely.
+    """
+    before_curves, after_curves = _curve_values(before), _curve_values(after)
+    curve_changes = []
+    for key in sorted(set(before_curves) | set(after_curves)):
+        was = before_curves.get(key, {})
+        now = after_curves.get(key, {})
+        if was == now:
+            continue
+        model, compound = key
+        curve_changes.append({
+            "Model": model, "Compound": compound,
+            "IC50 before": _qualified(was), "IC50 after": _qualified(now),
+            "Emax before": _fmt(was.get("emax"), 3),
+            "Emax after": _fmt(now.get("emax"), 3),
+            "AUC before": _fmt(was.get("auc"), 3),
+            "AUC after": _fmt(now.get("auc"), 3),
+            "Status": (f"{was.get('status')} → {now.get('status')}"
+                       if was.get("status") != now.get("status")
+                       else now.get("status", "")),
+        })
+
+    before_qc, after_qc = _qc_values(before), _qc_values(after)
+    qc_changes = []
+    for key in sorted(set(before_qc) | set(after_qc)):
+        was, now = before_qc.get(key, {}), after_qc.get(key, {})
+        if was == now:
+            continue
+        qc_changes.append({
+            "Plate": key[0], "Read": key[1],
+            "Verdict": (f"{was.get('status')} → {now.get('status')}"
+                        if was.get("status") != now.get("status")
+                        else now.get("status", "")),
+            "Z′ before": _fmt(was.get("z_prime"), 3),
+            "Z′ after": _fmt(now.get("z_prime"), 3),
+            "Vehicle CV before": _fmt(was.get("vehicle_cv"), 3),
+            "Vehicle CV after": _fmt(now.get("vehicle_cv"), 3),
+            "Wells excluded": f"{was.get('n_excluded')} → {now.get('n_excluded')}",
+        })
+
+    verdict_flips = [c for c in qc_changes if "→" in str(c["Verdict"])]
+    return {"curves": curve_changes, "qc": qc_changes,
+            "verdict_flips": verdict_flips}
+
+
+def _qualified(values: dict) -> str:
+    if not values:
+        return "—"
+    if values.get("status") == "excluded_plate_failed":
+        return "not tested"
+    value = values.get("ic50_um")
+    if value is None:
+        return "no fit"
+    qualifier = values.get("ic50_qualifier", "")
+    prefix = qualifier if qualifier in (">", "<") else ""
+    return f"{prefix}{_fmt(value)}"

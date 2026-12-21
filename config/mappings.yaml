@@ -153,6 +153,8 @@ qc:
   # without the bench note. Percentage points of viability.
   replicate_row_max_gap_pct: 25.0
 
+  # (app settings live under `app:` at the end of this file)
+
   # Minimum usable wells per control side after exclusions. Z' is the real
   # filter; this guards the case where so few controls survive that Z' is
   # computed from almost nothing and means little.
@@ -181,3 +183,65 @@ qc:
   # A row whose own vehicle wells fall below this fraction of the plate's
   # vehicle median is a physical artifact: a drug cannot dim its own controls.
   row_vehicle_artifact_fraction: 0.80
+
+# ---------------------------------------------------------------------------
+# App settings
+# ---------------------------------------------------------------------------
+app:
+  # Catalog offered when a technician excludes a well. A free-text "Other"
+  # entry is always available, so the list never prevents someone describing
+  # what they actually saw -- it just stops 'bubble', 'Bubble' and 'air
+  # bubble' becoming three different strings, which would make it impossible
+  # to ask how many wells were lost to any one cause across a batch.
+  #
+  # Every entry below is a defect that actually occurred in this dataset or
+  # was recorded in bench_notes.md, rather than a generic list:
+  #   dried / evaporated   - D10, row P of MC384-10234, humidity pan empty
+  #   uneven dispensing    - MC384-10237, sticking multichannel
+  #   contamination        - MC384-10238, mycoplasma test pending
+  #   instrument error     - D9, the OVRFLW and '-' tokens
+  exclusion_reasons:
+    - "Dried / evaporated well"
+    - "Bubble or meniscus"
+    - "Uneven reagent dispensing"
+    - "Suspected contamination"
+    - "Edge effect"
+    - "Instrument or read error"
+    - "Visible debris in well"
+    - "Other (describe below)"
+
+  # The catalog entry that requires the free-text box to be filled in.
+  other_reason_label: "Other (describe below)"
+
+  # Flag codes, in words a bench scientist reads without a glossary. A code
+  # is for a machine; a scientist deciding whether to trust a number needs a
+  # sentence. Anything missing here falls back to the code itself rather than
+  # being hidden, so a new flag is visible even before someone writes its
+  # translation.
+  flag_language:
+    contamination_unresolved: >-
+      contamination suspected and not yet ruled out; the mycoplasma test for
+      this line was still pending
+    uneven_reagent_dispense: >-
+      reagent was dispensed unevenly on this plate, so replicate wells may
+      disagree more than usual
+    orientation_corrected: >-
+      this plate was read the wrong way round and the pipeline rotated it
+      back before use
+    superseded_read: >-
+      this plate was read more than once; an earlier read was replaced
+    exclusion_unverified: >-
+      a bench note asked for wells to be excluded but the data did not
+      confirm the problem, so nothing was excluded
+    ledger_record_refused: >-
+      a manual edit could not be applied and was skipped; see the audit trail
+
+  # Which genotype each targeted compound is meant to act on. Used only to
+  # highlight the matched model in the cross-model view -- a sanity check a
+  # scientist makes by eye anyway: did the drug work where the mutation is?
+  # Cytotoxics are deliberately absent; they have no matched genotype.
+  compound_targets:
+    Sotorasib: "KRAS G12C"
+    Osimertinib: "EGFR"
+    Olaparib: "BRCA1"
+    Alpelisib: "PIK3CA"
