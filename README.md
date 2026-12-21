@@ -30,7 +30,12 @@ parse  ->  transform  ->  QC  ->  fit  ->  load
 | transform | `transform.py` | Apply verified corrections, exclude wells, normalize to % viability |
 | QC | `qc.py` | Score each read; PASS / FAIL with a reason |
 | fit | `fit.py` | 4PL dose-response per model x compound |
-| load | `database.py` | Write nine tables to DuckDB |
+| load | `database.py` | Write ten tables to DuckDB |
+
+Before `parse`, the pipeline replays `outputs/manual_entries.jsonl` -- the
+append-only record of edits made in the app -- so an analyst's exclusions and
+run registrations are reapplied on every rebuild. See
+[Using the app](#using-the-app).
 
 ### A bench note is a claim, not an instruction
 
@@ -62,15 +67,19 @@ Every correction is stored with its citation (the quote) and its verification
 | `outlier_wells` | Replicate wells far from their dose group -- flagged, **kept in the fit** |
 | `ic50_stability_ratio` | Fold-change in IC50 if the most deviant well were dropped. ~1.0 = robust |
 | `emax_viability_pct` | Observed median viability at the top dose |
-| `auc` | Trapezoid over log10(concentration), normalised to the tested range. 1.0 = no effect. |
+| `auc` | Trapezoid over log10(concentration), normalised to the tested range. 1.0 = no effect. **Descriptive, not a fitted quantity** -- see below |
 
 The two IC50s coincide only when a drug kills completely. When it plateaus they
-diverge sharply -- on this screen they differ by more than 15% on **28 of 40**
-curves, and by **11x** for ORG-LU-022 / trametinib (relative 0.25 uM, absolute
-2.82 uM, plateau 46.6%). The relative IC50 rescales to the drug's own plateau,
-so a compound that never kills more than half the cells gets a flattering
-number. For choosing compounds that is the wrong answer, which is why the
-absolute IC50 is the one reported. See **D15** in `DECISIONS.md`.
+diverge sharply -- on this screen they differ by more than 15% on **27 of the
+29** curves with a measurable IC50. The clearest case is ORG-CR-031 /
+trametinib: its relative IC50 of **0.32 uM** reads as a potent drug, but its
+Emax is **51.7%**, the curve never crosses 50% inside the tested range, and the
+absolute IC50 is censored at **>1 uM**. ORG-LU-022 / trametinib shows the same
+effect with a measurable value: relative 0.249 uM against absolute 0.675 uM, a
+**2.7x** gap, lower plateau 46.6%. The relative IC50 rescales to the drug's own
+plateau, so a compound that never kills more than half the cells gets a
+flattering number. For choosing compounds that is the wrong answer, which is why
+the absolute IC50 is the one reported. See **D15** in `DECISIONS.md`.
 
 **A fitted plateau is not always a measurement either.** A 4PL always
 returns a `bottom`, whether or not the experiment went far enough to see
@@ -86,6 +95,24 @@ the data. Those rows get `ic50_qualifier` of `>` or `<`, `fit_status =
 'censored'`, and `ic50_um` holds the **range bound**, not an estimate. 11 of 48
 curves are censored. Always filter on `ic50_qualifier = '='` before computing
 statistics over IC50s.
+
+### AUC is descriptive, and it ranks models rather than compounds
+
+`auc` is computed from the **observed** median viability at each tested
+concentration, **not** from the fitted curve. The mainstream convention (GDSC)
+integrates the 4PL instead, which makes AUC and the fit agree exactly. This
+pipeline does not, for one reason: `plateau_observed` is false on **10 of 40**
+curves, so for a quarter of the screen the fitted curve descends to a plateau
+the wells never reached. Integrating it would fold that extrapolation into the
+area. Medians rather than means, so one bad replicate cannot drag the number;
+medians are clipped to [0, 100] first, which guards against noise above 100% at
+the inert end of a series and biases AUC marginally **upward**. AUC is therefore
+a description of the measured points, not a model parameter, and it will not
+agree with the fitted curve to the last decimal.
+
+It is also **range-dependent**: olaparib was tested to 30 uM and osimertinib to
+1 uM, so AUC compares **models within one compound**, never compounds against
+each other. See **D20** in `DECISIONS.md`.
 
 ### Failed plates are recorded, not deleted
 
@@ -160,11 +187,23 @@ numbers are still recorded as diagnostics. See **D17** in `DECISIONS.md`.
 | `dose_response` | 48 | Fitted curves per model x compound |
 | `corrections` | 51 | Every change made, with citation and verification |
 | `flags` | 4 | Open caveats, including those needing human confirmation |
+| `audit_log` | 0 | One row per edit made in the app; 0 until someone makes one |
 
 Excluded wells stay in `well_reads` with `is_excluded` and `exclusion_reason`,
 so any result can be recomputed with them included.
 
-### Two views
+`audit_log` carries `seq`, `ts`, `actor` and `actor_name`, the `action`, the
+`plate_barcode` and `well` it touched, and the reason given. It is a mirror of
+the JSONL ledger, rebuilt from it on every run, so the database can be deleted
+without losing a single edit. The whole history of manual work answers to one
+query:
+
+```sql
+SELECT seq, ts, actor, action, plate_barcode, well, reason
+FROM audit_log ORDER BY seq;
+```
+
+### Three views
 
 The base tables are normalised: a compound and its concentration are facts
 about a **layout position**, not about a well read, so they are stored once
@@ -176,12 +215,104 @@ useful question there is. Two views remove that cost:
 |---|---|---|
 | `well_results` | one row per well per plate read | the analysis-ready table: well, compound, concentration (always µM), raw RLU, % viability, exclusion status and the plate's QC verdict, all in one place |
 | `curve_flags` | one row per curve per open flag | the full message and evidence behind the codes in `dose_response.flags` |
+| `manual_exclusions_current` | one row per well currently excluded by hand | what the app's edits add up to **now**, after an exclusion that was later undone cancels out (latest event wins) |
 
 ```sql
 SELECT compound, concentration_um, raw_rlu, viability_pct
 FROM well_results
 WHERE plate_barcode = 'MC384-10234' AND NOT is_excluded;
 ```
+
+## Using the app
+
+```bash
+docker compose up app     # then open http://localhost:8080
+```
+
+Written for whoever ran the plates. You do not need to know SQL or touch a
+file to use any of it.
+
+**Start by putting your initials in the sidebar.** Every screen is readable
+without them, but nothing will let you change anything until they are there,
+because an exclusion that nobody signed is an exclusion nobody can ask about
+later. A full name is optional and only makes the audit trail easier to read.
+
+| Screen | The question it answers |
+|---|---|
+| **Overview** | *Did my plate work?* Every run with its QC verdict, Z', signal window and the reason for any failure. Start here. |
+| **Plate view** | *What actually happened on the plate?* The 384 wells as a heatmap in their real positions. Excluded wells are outlined in red and still drawn -- you can see what was dropped and why. Hover any well for its compound, dose, RLU and viability. |
+| **Results** | *What did my compound do?* Pick a model and compound: the dose-response curve with every individual well plotted, and IC50, Emax and AUC beside it. |
+| **Compare models** | *Does this drug hit the line it should?* One compound across every organoid line tested, so a matched genotype can be read against the unmatched ones in a single view. |
+| **Data entry** | *Something was wrong with that well.* Exclude a well, restore one, or register a run that is not on the run sheet. |
+| **Audit trail** | *Who changed what?* Every edit, in order, with who made it, when, and why. |
+
+### Numbers are shown the way they were measured
+
+The app never prints a number that looks more certain than it is.
+
+- An IC50 the curve never reached is shown as **`> 10 µM`**, not as a number.
+  A curve with no usable fit says **"no fit"**, not a blank.
+- An Emax from wells that never reached a plateau is labelled as such, so a
+  fitted floor is never read as a measurement.
+- Anything affected by a manual edit is marked **EDITED** -- on screen, in
+  the tables, and in every CSV export.
+- Flags are shown as sentences ("the top dose did not reach a plateau"), not
+  as codes. If you see a bare code, the catalog in `config/mappings.yaml`
+  needs a line adding; that is a documentation gap, not a data problem.
+
+### Excluding a well
+
+**Data entry → Exclude a well.** Pick the plate, then the well -- the dropdown
+shows you the compound, the dose and the current viability next to each
+position, so you are choosing a well you recognise rather than a coordinate.
+Pick a reason from the list (the eight entries are drawn from defects that
+actually occurred in this dataset) or choose *Other* and write your own.
+
+Then **Preview**. This is the part that matters: before anything is committed,
+the app reruns the real pipeline and shows you **every curve that moves**, with
+IC50, Emax and AUC before and after, and any QC verdict that flips. Only then
+does **Commit** appear.
+
+Preview is there because the consequence of an exclusion is usually larger than
+it looks. Excluding a single vehicle well on MC384-10233 moves **eight** curves,
+not one, because the vehicle median is the 100% anchor for the whole plate. An
+app that applied the edit silently would have hidden that.
+
+Nothing is deleted. The well stays in the database with its original reading;
+it is marked excluded, not removed. **Restore a well** undoes it, and also
+requires a reason -- undoing a judgment is a judgment.
+
+### Registering a run that is not on the run sheet
+
+**Data entry → Register a run.** For a plate that was read but never written
+down. The form checks what it can: the model has to exist (a near-miss offers
+you the right one rather than just refusing), the date has to be a real ISO
+date, the barcode has to be well-formed and not already registered. A run
+registered this way is recorded as app-sourced and raises a flag, because a
+run nobody wrote on the sheet is worth a second look even once it is in.
+
+### Adding a new reader export
+
+The app does not take file uploads. To add a plate:
+
+1. Drop the reader export into `data/raw/reader_exports/`.
+2. Press **Rebuild** in the sidebar (or `docker compose run --rm pipeline`).
+
+A full rebuild takes about three seconds, which is why the app rebuilds rather
+than patching the database in place: every number on screen comes from the same
+code path as a clean run, so the app and the pipeline cannot drift apart.
+
+### Your edits survive a rebuild
+
+Edits are written to `outputs/manual_entries.jsonl`, an append-only ledger, and
+replayed at the start of every pipeline run. Delete `outputs/organoid.duckdb`
+entirely and rebuild: your exclusions come back. The database is disposable;
+the ledger is not. `tests/test_manual_edits.py` enforces this.
+
+If a replayed edit no longer makes sense -- the well it names is gone, or the
+pipeline has since excluded it for a reason of its own -- the pipeline does not
+crash and does not silently drop it. It raises a flag, says so in the run
+summary, and continues.
 
 ## Figures
 
@@ -196,6 +327,61 @@ running the pipeline):
 
 Both are rendered **from the database**, not from values held in code, so a
 figure cannot disagree with the table a reader queries.
+
+## Known limitations
+
+Things that are genuinely not handled. Where a limitation would change how a
+number should be read, it is also surfaced in the app rather than only here.
+
+**The identity is self-attested, not authenticated.** The sidebar asks who you
+are and believes you. This makes the audit trail an honest record of a
+cooperative lab, not evidence against a hostile one. Real authentication is
+the first thing to add before more than one person uses it.
+
+**One writer at a time.** The ledger is appended by a single Streamlit process
+with no lock. Two people editing at once could interleave writes. Fixing this
+properly means a file lock or moving the ledger into a database that has one.
+
+**No file upload.** A new reader export has to be dropped into
+`data/raw/reader_exports/` on disk, then Rebuild pressed. Upload was explicitly
+out of scope; the workflow is documented above instead of being left implicit.
+
+**You cannot annotate without excluding.** If a well looks odd but you are not
+prepared to drop it, there is nowhere to say so. That is the gap I would close
+first -- it is exactly the case where a scientist's doubt currently goes
+unrecorded, which is the thing the rest of this design is built to prevent.
+
+**You cannot override a QC verdict.** A plate that fails is failed. A human who
+disagrees with the Z' threshold has to argue with `config/mappings.yaml` and
+rerun, which is auditable but not fast.
+
+**The flag catalog is a fixed list.** `config/mappings.yaml` maps flag codes to
+plain sentences. A code the pipeline emits but the catalog does not know falls
+back to the raw code -- readable, but not the plain-English the rest of the app
+promises. New flags need a line adding there.
+
+**Rebuild is all-or-nothing.** Every edit reruns the whole pipeline. At 2,688
+wells that takes about three seconds and buys exact agreement between the app
+and a clean run, which is the right trade here. At a hundred times the data it
+would not be, and incremental recomputation would have to replace it.
+
+**AUC is not comparable across compounds.** It integrates the observed medians
+over each compound's own dose range, so it ranks models within one compound and
+nothing more. Comparing two compounds by AUC compares their dilution series as
+much as their potency. See **D20** in `DECISIONS.md`.
+
+**IC50 has no confidence interval.** The 4PL reports a point estimate from a
+single-start fit. There is no uncertainty on it, no goodness-of-fit statistic
+published alongside it, and no multi-start check that the optimiser found the
+global minimum. A converged fit is reported as a fit.
+
+**Two plates fail QC, and 11 of 48 curves are censored.** Those results are
+kept and labelled, not deleted -- but they are not evidence. The censored
+curves report a bounded IC50 (`> 10 µM`) rather than a number.
+
+**The replicate-agreement threshold is a judgment.** 25% maximum gap between
+replicate rows is a chosen number, not a derived one, and it is recorded as a
+diagnostic rather than used to exclude anything. See **D17**.
 
 ## Where the reasoning is written down
 

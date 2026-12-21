@@ -2,17 +2,47 @@
 
 Judgment calls about the data and the design, recorded as I made them.
 
-Findings came from `exploration/explore_data.py`, a read-only script that walks
-every raw input and compares what the data shows against what the paperwork
-claims. It reported **54 findings** (17 ERROR, 24 WARN, 13 INFO). Reproduce with:
+Findings came from `exploration/explore_data.py`, a read-only script comparing
+what the data shows against what the paperwork claims — **54 findings**
+(17 ERROR, 24 WARN, 13 INFO). Reproduce with
+`docker compose run --rm pipeline python exploration/explore_data.py`.
 
-```bash
-docker compose run --rm pipeline python exploration/explore_data.py
-```
+Every entry names the module implementing it and where a scientist can check
+it. Several decisions were wrong first time; the wrong version is kept
+alongside the fix rather than quietly replaced.
 
-Every entry names the module that implements it and the table or log line a
-scientist can check it in. Entries record the mistakes too: several decisions
-here were wrong first time, and the wrong version is kept alongside the fix.
+## At a glance
+
+Twenty data decisions and thirteen design decisions. The one-line version:
+
+| # | Decision | Verified by |
+|---|---|---|
+| **D1** | MC384-10235 was read 180° out; detect from the data and rotate | controls inverted: vehicle 6,174 vs kill 251,729 |
+| **D2** | MC384-10236 was read twice; keep the warm re-read, mark the cold one superseded | 19.4 °C read is 39% dimmer plate-wide |
+| **D3** | `ORG-OV-091` does not exist; correct to `ORG-OV-019` | registry + bench note + BRCA1/olaparib response |
+| **D4** | Date conventions are mixed *within* one file; resolve each row separately | instrument timestamps, which no human typed |
+| **D5** | Canonicalize every identifier; refuse what will not resolve | 11 format violations; refusing is what caught D3 |
+| **D6** | Normalize to µM, mapping **both** Unicode mu characters | U+00B5 and U+03BC both present |
+| **D7** | Explicit compound alias table, no prefix matching | `PTX` shares no prefix with `Paclitaxel` |
+| **D8** | Read dilution direction per layout; never assume | the two layouts run in opposite directions |
+| **D9** | `OVRFLW` and `-` mean different things; neither becomes zero | overflow means *no* killing — zero would invert it |
+| **D10** | Exclude row P of MC384-10234; keep row O | row P's own vehicle wells at 0.708× plate median |
+| **D11** | MC384-10239 was never read; load as `discarded` | no reader data exists for it |
+| **D12** | Bench notes enter as hand-written annotations, each gated on a check | a note is a claim, not an instruction |
+| **D13** | A layout revision binds only plates treated after its date | change-log rows are not in date order |
+| **D14** | Failed plates stay in the database with NULL metrics | else "failed" looks like "never run" |
+| **D15** | IC50 means the **absolute** IC50, never extrapolated | the two definitions differ on 27 of the 29 measurable curves |
+| **D16** | Cell-free wells are a QC check, not a background subtraction | subtraction cancels exactly in two-point normalization |
+| **D17** | Removed two QC rules that could not work | one was unreachable; one fired on the healthiest plates |
+| **D18** | Censor from the curve's values; label extrapolated plateaus | a pinned parameter censored a curve that crossed 50% |
+| **D19** | Insert by column name, never positionally | names matched, order did not — values were misaligned |
+| **D20** | AUC integrates observed medians; it ranks models, not compounds | range-normalised: olaparib to 30 µM vs osimertinib to 1 µM |
+
+Design decisions **A1–A5** cover the stack, the read-only data mount, parsing
+the layouts twice and cross-checking, JSON Lines logging, and the explicit
+4PL fit. **A6–A13** cover the app: the ledger that outlives the database,
+preview-before-commit, validation shared with the pipeline, honest rendering,
+and the two display bugs this design did *not* catch on its own.
 
 ---
 
@@ -221,30 +251,21 @@ here were wrong first time, and the wrong version is kept alongside the fix.
   ORG-LU-022 is an EGFR L858R line, so a strong response there is exactly what
   the biology predicts. Excluding both rows would throw away a true result;
   excluding neither would report a dried row as drug response.
-- **Three further checks, all run against the data:**
-  1. *Row P's vehicle deficit is unique to row P.* Every other row's vehicle
-     median sits between 0.93x and 1.13x the plate median; row P is at
-     **0.708x** (157,764 vs 222,903), against a 0.80 threshold
-     (`row_vehicle_artifact_fraction`). It is not a marginal call.
-  2. *The matched-dose comparison.* Rows O and P are replicate osimertinib
-     rows at identical concentrations. Row P reads lower at **all 10 of 10**
-     doses, mean **23.0 pp**, worst **42.8 pp**. Replicate rows should be
-     exchangeable; a one-sided deficit at every dose is an artifact
-     signature, not scatter. The deficit is small at the top dose (+5.1 pp,
-     where both rows are at the floor) and large at the bottom (+42.8 pp),
-     i.e. proportional signal loss — which is what fewer live cells and so
-     less ATP looks like, and what drying would produce.
-  3. *Excluding it tightens QC.* Vehicle CV falls **11.0% -> 8.2%** and Z'
-     rises **0.654 -> 0.742** when row P is dropped.
-- **The honest limit of the anchor argument.** Row P's two dried vehicle
-  wells do drag the 100% anchor down, but only from 227,480 to 222,903 —
-  a **2.0%** shift. That biases every viability on the plate upward
-  slightly, so it is a real reason to exclude; it is not on its own a
-  decisive one. The case rests on the bench note plus checks 1 and 2.
-- **This is a judgement call.** A reasonable analyst could keep-and-flag
-  instead. What tips it to exclusion is the combination: a cause recorded at
-  the bench *before* anyone looked at the numbers, a one-sided direction, and
-  contaminated anchors. Any one alone would have justified only a flag.
+- **Three further checks against the data:**
+  1. *Unique to row P.* Every other row's vehicle median is 0.93x-1.13x the
+     plate median; row P is **0.708x**, against a 0.80 threshold. Not marginal.
+  2. *Matched doses.* Rows O and P are replicate osimertinib rows. Row P reads
+     lower at **all 10 of 10** doses (mean 23.0 pp, worst 42.8 pp). A
+     one-sided deficit at every dose is an artifact signature, not scatter —
+     and it is proportional (small at the floor, large at low dose), which is
+     what fewer live cells and less ATP look like.
+  3. *It tightens QC.* Vehicle CV 11.0% -> 8.2%, Z' 0.654 -> 0.742.
+- **The anchor argument is the weakest of the four.** The dried wells shift
+  the 100% anchor only 227,480 -> 222,903, a **2.0%** bias. Real, but not
+  decisive on its own; the case rests on the bench note plus checks 1 and 2.
+- **This is a judgement call.** Keep-and-flag would be defensible. What tips
+  it is the combination: a cause recorded at the bench *before* anyone saw
+  the numbers, a one-sided direction, and contaminated anchors.
 - **Scope:** the exclusion is keyed to plate MC384-10234 only. Row P on other
   plates is healthy and stays in.
 - **Where it's handled:** `config/annotations.yaml` (the claim),
@@ -333,31 +354,24 @@ here were wrong first time, and the wrong version is kept alongside the fix.
 - **Options I considered:** (a) delete the plate's rows entirely; (b) write
   the curves anyway with a warning; (c) keep the wells and QC row, and write
   results rows with NULL metrics and an explicit status.
-- **What I chose and why:** a failed plate contributes **no numbers** to any
-  curve, but it is never dropped from the database. Its wells and its
-  `plate_qc` row are kept with the FAIL verdict and the reason string, and a
-  `dose_response` row is still written for every model x compound with
-  `fit_status = 'excluded_plate_failed'` and IC50, Emax and AUC left NULL.
-  The alternative — writing no row at all — makes a **failed** assay
-  indistinguishable from one that was **never run**, which is the more
-  damaging ambiguity: a reader querying for ORG-BR-045 + trametinib would get
-  an empty result either way and could not tell whether to go and look for
-  the data or to go and re-run it.
-- **Flagged-but-passing is a different case.** MC384-10238 carries an
-  unresolved contamination flag but passes QC (Z' 0.812), so it **does** feed
-  curves, with `contamination_unresolved` carried on every one of its result
-  rows. Failing QC suppresses numbers; a flag travels with them.
-- **Re-screen recommendation:** **ORG-BR-045 should be re-screened against all
-  eight compounds on a fresh plate.** The failure is plate-level — a Z' of
-  0.193 means the vehicle and kill populations overlap, so nothing on that
-  plate is interpretable — and it says nothing about the model or the
-  compounds. The superseded MC384-10236 cold read needs no re-screen: the
-  same plate was re-read warm 33 minutes later and that read passes
-  (Z' 0.746), so the data already exists.
-- **Where it's handled:** `pipeline/qc.py::assess` (verdict),
-  `pipeline/fit.py` (the gate, logging event
-  `plate_failed_excluded_from_curves` with the per-curve re-screen
-  recommendation), `pipeline/database.py` (the NULL-valued rows).
+- **What I chose and why:** (c). A failed plate contributes **no numbers**,
+  but is never dropped. Its wells and `plate_qc` row keep the FAIL verdict
+  and reason, and a `dose_response` row is still written per model x compound
+  with `fit_status = 'excluded_plate_failed'` and NULL metrics. Writing no row
+  would make a **failed** assay indistinguishable from one **never run** —
+  both return nothing, and the reader cannot tell whether to go looking for
+  the data or go re-run it.
+- **Flagged-but-passing is the opposite case.** MC384-10238 carries an
+  unresolved contamination flag but passes (Z' 0.812), so it **does** feed
+  curves with the flag on every result row. Failing QC suppresses numbers;
+  a flag travels with them.
+- **Re-screen:** ORG-BR-045 needs re-screening against all eight compounds —
+  Z' 0.193 means the control populations overlap, so nothing on that plate is
+  interpretable. The superseded 10236 cold read does not: the same plate was
+  re-read warm 33 minutes later and passes (Z' 0.746).
+- **Where it's handled:** `pipeline/qc.py::assess`, `pipeline/fit.py` (the
+  gate, logging `plate_failed_excluded_from_curves` with the re-screen
+  recommendation), `pipeline/database.py`.
 - **How a scientist can see it:** `SELECT * FROM dose_response WHERE
   fit_status = 'excluded_plate_failed'` lists exactly what needs re-running,
   and joins to `plate_qc` for the reason.
@@ -369,36 +383,38 @@ here were wrong first time, and the wrong version is kept alongside the fix.
   **relative** IC50 is the fitted curve's inflection point -- halfway between
   its upper and lower plateaus, wherever those are. They coincide only when a
   drug kills completely.
-- **What I observed:** on this screen they differ by more than 15% on **28 of
-  40** fitted curves, and by **11x** for ORG-LU-022 / trametinib (relative
-  0.25 uM, absolute 2.82 uM, lower plateau 46.6%). The gap tracks Emax: SN-38
-  (Emax 8.6%) differs by 1.14x, palbociclib (Emax 45-47%) by 6-8x.
+- **What I observed:** they differ by more than 15% on **27 of the 29** curves
+  with a measurable IC50. (37 of all 40 fitted curves differ, but a ratio
+  taken against a censored bound is not a real comparison, so 29 is the
+  honest denominator.) The clearest case is ORG-CR-031 / trametinib: its
+  relative IC50 is **0.32 uM**, which reads as a potent drug — while its Emax
+  is **51.7%**, the curve never crosses 50% inside the tested range, and the
+  absolute IC50 is censored at **>1 uM**. ORG-LU-022 / trametinib shows the
+  same thing with a measurable value: relative **0.249 uM** against absolute
+  **0.675 uM**, a **2.7x** gap, lower plateau 46.6%. The gap tracks Emax:
+  SN-38 (Emax 8.3-8.6%) differs by 1.1x, palbociclib (Emax 45-47%) by
+  3.6-4.5x.
 - **Options I considered:** (a) report the relative IC50 (the inflection
   point); (b) report the absolute IC50; (c) report both and let the reader
   choose.
-- **What I chose and why:** report the **absolute** IC50. In a screen whose
-  purpose is choosing compounds, a drug that never kills more than half the
-  cells is weak, and the relative IC50 hides exactly that by rescaling to the
-  drug's own plateau. The absolute number keeps potency and efficacy from
-  being silently mixed.
-- **Censoring:** the absolute IC50 is reported **only when the fitted curve
-  genuinely crosses 50% inside the tested range**. Outside it the value would
-  be extrapolation beyond the data, so the row is marked `censored` with a
-  qualifier (`>` or `<`) and `ic50_um` holds the range bound, not a number
-  anyone should use as a measurement. 11 of 48 curves are censored.
-- **What is stored alongside:** `ic50_relative_um`, `fit_top_pct` (upper
-  plateau, viability at low dose), `fit_bottom_pct` (lower plateau, at high
-  dose) and `hill_slope`, so any curve can be redrawn and any other summary
-  recomputed without refitting. They are labelled in the schema comments and
-  in the README; `ic50_relative_um` carries an explicit warning not to rank
-  compounds on it.
+- **What I chose and why:** (b), the **absolute** IC50. In a screen for
+  choosing compounds, a drug that never kills more than half the cells is
+  weak, and the relative IC50 hides that by rescaling to the drug's own
+  plateau — silently mixing potency with efficacy.
+- **Censoring:** reported **only where the fitted curve crosses 50% inside
+  the tested range**; outside it the value would be extrapolation, so the row
+  is `censored` with a `>` or `<` qualifier and `ic50_um` holds the range
+  bound, not a measurement. 11 of 48 curves are censored.
+- **Stored alongside:** `ic50_relative_um`, `fit_top_pct`, `fit_bottom_pct`
+  and `hill_slope`, so any curve can be redrawn without refitting. Each is
+  labelled in the schema and carries a DuckDB column comment, so the caveats
+  travel with the database file.
 - **I had this wrong, and inconsistently.** The first version reported the
-  **relative** IC50 while censoring on the **absolute** criterion -- so the
-  decision of *whether* to report a number used one definition and the number
-  reported used the other. ORG-CR-031 / trametinib came out as `>1 uM` while
-  ORG-OV-019 / palbociclib, with a near-identical plateau, came out as
-  `=0.92 uM`. Those sat in the same column and were not comparable. This bites
-  Challenge 3 directly, which is about CR-031's trametinib response.
+  **relative** IC50 while censoring on the **absolute** criterion, so the
+  decision whether to report and the number reported used different
+  definitions: ORG-CR-031/trametinib came out `>1 uM` while
+  ORG-OV-019/palbociclib, with a near-identical plateau, came out `=0.92 uM`,
+  in the same column and not comparable.
 - **Where it's handled:** `pipeline/fit.py` (`four_param_logistic`,
   `_absolute_ic50`), `pipeline/database.py` (`dose_response`).
 
@@ -440,37 +456,33 @@ else.
 - **Options I considered:** (a) keep both rules as they were; (b) retune the
   thresholds; (c) remove them as rules, keep the numbers as diagnostics, and
   replace them with a check that can actually fail a bad plate.
-- **Vehicle control CV > 20%: removed, provably redundant.**
-  `Z' = 1 - 3(sd_v + sd_k)/(mean_v - mean_k)`. On this assay S/B is about 40,
-  so the kill mean is ~2.5% of the vehicle mean and the separation is
-  essentially `mean_v`. Passing `Z' >= 0.5` therefore requires
-  `3*sd_v <= mean_v/2`, i.e. **vehicle CV <= ~16.7%**. The measured cap across
-  the seven reads is 15.1-16.1%. A 20% threshold sits above a ceiling Z' has
-  already enforced, so it could only ever restate a Z' failure in other words.
-  It never fired independently on this data, and it could not have.
-- **Kill control CV > 20%: removed**, for the opposite reason. Those wells sit
-  at the detector floor, where a large relative spread on a tiny mean is
-  expected. It was already marked "noted only", which is an admission that it
-  was not a rule.
+- **Vehicle CV > 20%: provably redundant.**
+  `Z' = 1 - 3(sd_v + sd_k)/(mean_v - mean_k)`. With S/B around 40 the kill
+  mean is ~2.5% of the vehicle mean, so the separation is essentially
+  `mean_v` and `Z' >= 0.5` requires `3*sd_v <= mean_v/2`, i.e. **vehicle CV
+  <= ~16.7%**. The measured cap across the seven reads is 15.1-16.1%. A 20%
+  threshold sits above a ceiling Z' already enforces: it could only restate a
+  Z' failure in other words, and never fired independently because it cannot.
+- **Kill CV > 20%: removed for the opposite reason.** Those wells sit at the
+  detector floor where a large relative spread on a tiny mean is expected. It
+  was already marked "noted only" — an admission it was not a rule.
 - **Treatment wells above 100% > 20%: removed as a rule, kept as a number.**
-  A well above 100% is just one brighter than the vehicle median, and at the
-  inert end of a dilution series roughly half are, by construction. It fired
-  on **4 of 7 reads including the two healthiest plates on the screen**
-  (Z' 0.797 and 0.812) and on **neither** of the two that actually failed. It
-  was measuring the dilution design and was anti-correlated with plate health.
-- **What replaced it:** `inert_dose_median_viability_pct`. Take the doses
-  where the drug is demonstrably inert (per-dose median viability above 80%)
-  and check that those wells -- untreated in all but name -- have a median
-  near the 100% the vehicle controls define. That is a two-sided test of the
-  anchor itself and does not move when the dilution series changes. Observed
-  **94.5-98.8% on passing reads** and **89.0% on the failed cold read**;
-  the limit is 15 points of drift.
-- **The effect on the QC table:** five passing reads now carry **no reason
-  text at all**, and the two failures carry exactly one reason each (the Z').
-  Before, four passing plates carried warnings, which is what made the output
-  look as though everything was failing.
-- **Both retired CVs are still computed and stored.** Once Z' has failed, they
-  say which side of the assay was noisy. They are diagnostics, not rules.
+  A well above 100% is one brighter than the vehicle median, and at the inert
+  end of a dilution series about half are by construction. It fired on **4 of
+  7 reads including the two healthiest plates** (Z' 0.797, 0.812) and on
+  **neither** that failed — it measured the dilution design and was
+  anti-correlated with plate health.
+- **What replaced it:** `inert_dose_median_viability_pct` — at doses where
+  the drug is demonstrably inert (per-dose median above 80%), those wells are
+  untreated in all but name and their median should sit near 100%. A
+  two-sided test of the anchor that does not move with the dilution series.
+  Observed **94.5-98.8% passing**, **89.0% on the failed cold read**; limit
+  15 points.
+- **Effect:** five passing reads now carry **no reason text at all** and the
+  two failures carry one reason each. Before, four passing plates carried
+  warnings, which made the output look as though everything was failing.
+- **Both CVs are still stored** — once Z' fails they say which side was
+  noisy. Diagnostics, not rules.
 
 ### D18: Censoring is decided from the curve's values, and a fitted plateau is labelled when it is extrapolation
 
@@ -480,40 +492,33 @@ Two faults in reporting fitted parameters as if they were measurements.
   optimiser stops pegging; (b) compare the midpoint parameter to the range but
   special-case pinned fits; (c) stop using the parameter for the decision and
   evaluate the curve's values at the range edges.
-- **Censoring keyed to a parameter instead of the curve.** The rule compared
-  the fitted midpoint parameter against the tested range. When the optimiser
-  pegged that parameter at a bound, the comparison censored curves that
-  plainly crossed 50%: ORG-LU-014 / paclitaxel on MC384-10233 was reported as
-  `>0.1 uM` alongside its own Emax of 33.5%, which is self-contradictory.
-  The decision now evaluates the fitted curve **at the lowest and highest
+- **Censoring was keyed to a parameter, not the curve.** The rule compared
+  the fitted midpoint against the tested range, so when the optimiser pegged
+  that parameter at a bound it censored curves that plainly crossed 50%:
+  ORG-LU-014/paclitaxel on MC384-10233 read `>0.1 uM` beside its own Emax of
+  33.5%. The decision now evaluates the curve **at the lowest and highest
   tested dose** and asks whether 50% falls between them. A parameter can rest
   on a bound; a value at a dose cannot lie.
-- **The invariant that makes it structural.**
-  `_assert_censoring_consistent` refuses to publish a qualifier that
-  contradicts the observed data: `>` with an Emax below 50%, or `<` with a
-  dose observed above 50%. The logic is written so neither can arise; the
-  assert turns that into a checked property, so a later change to the rule
-  cannot quietly reintroduce the contradiction. Tested in
-  `tests/test_censoring.py`, including a synthetic pegged-parameter curve
-  that reproduces the original failure.
-- **Hill bound tightened from 10 to 5, which is not the fix.**
-  ORG-CR-031 / osimertinib pegged at 10; after tightening it pegs at 5. A
-  bound cannot stop an unidentified fit, it only moves it. What matters is
-  **reporting** it: any parameter resting on a bound now raises
-  `fit_parameter_pinned_at_bound` and is named in `fit_note`, because the
-  number it reports is the limit, not an estimate.
-- **A fitted plateau that the data never reached is now labelled.** A 4PL
-  always returns a `bottom`. ORG-LU-014 / osimertinib fits one at 21.7% from
-  wells that never fell below 83.0%. The gap is systematic: a mean of 4.4 pp
-  on curves that crossed 50%, 15.8 pp (worst 61.2) on curves that did not.
-  `plateau_observed` is false on **10 of 40** curves, and `fit_note` says so
-  in words.
-- **I reported these wrong before fixing them.** In a results summary I
-  selected `fit_bottom_pct` and labelled the column "Emax", which understated
-  osimertinib resistance in ORG-LU-014 as 21.8% when the wells read 83.0%.
-  The conclusion held -- that line is osimertinib-resistant -- but the number
-  shown was a fitted extrapolation presented as an observation. That is
-  exactly the confusion `plateau_observed` now prevents.
+- **An invariant makes it structural.** `_assert_censoring_consistent`
+  refuses any qualifier contradicting the data: `>` with Emax below 50%, or
+  `<` with a dose above 50%. The logic prevents both; the assert makes that a
+  checked property so a later change cannot reintroduce it. Covered in
+  `tests/test_censoring.py` with a synthetic pegged-parameter curve.
+- **Tightening the Hill bound from 10 to 5 is not the fix.**
+  ORG-CR-031/osimertinib pegged at 10, and now pegs at 5 — a bound moves an
+  unidentified fit, it cannot stop one. What matters is reporting it: any
+  pinned parameter raises `fit_parameter_pinned_at_bound` and is named in
+  `fit_note`.
+- **A plateau the data never reached is now labelled.** A 4PL always returns
+  a `bottom`; ORG-LU-014/osimertinib fits one at 21.7% from wells that never
+  fell below 83.0%. The gap is systematic — mean 4.4 pp on curves that
+  crossed 50%, 15.8 pp (worst 61.2) on those that did not. `plateau_observed`
+  is false on **10 of 40**.
+- **I reported this wrong before fixing it.** A results summary selected
+  `fit_bottom_pct` and labelled it "Emax", understating ORG-LU-014's
+  osimertinib resistance as 21.8% when the wells read 83.0%. The conclusion
+  held; the number was an extrapolation shown as an observation — exactly
+  what `plateau_observed` now prevents.
 
 ### D19: Database rows are inserted by column name, never positionally
 
@@ -532,6 +537,77 @@ Two faults in reporting fitted parameters as if they were measurements.
   if they disagree. A mismatch is now an error that says what is wrong
   instead of a corrupted table.
 - **Where it's handled:** `pipeline/database.py::load`.
+
+### D20: AUC integrates observed medians, and it ranks models, not compounds
+
+- **The definition:** trapezoidal area under viability-vs-log10(concentration),
+  taken from the **median** of the replicate wells at each tested
+  concentration, each median clipped to [0, 100], divided by the width of the
+  tested log range. The result runs 0-1, where **1 means no effect anywhere**
+  and 0 means complete kill at every dose.
+- **Options I considered:** (a) integrate the **fitted** 4PL curve, which is
+  the GDSC convention and the mainstream choice; (b) integrate the
+  **observed** per-dose medians; (c) integrate over raw rather than log
+  concentration.
+- **What I chose and why:** (b). Integrating the fit would make AUC inherit
+  every weakness of the fit — a failed or unidentified fit yields no AUC at
+  all. The decisive objection is sharper than that, and it is specific to this
+  screen: **`plateau_observed` is false on 10 of 40 curves** (D18), meaning
+  the fitted curve descends to a lower plateau the wells never reached.
+  ORG-LU-014 / osimertinib fits a bottom of **21.7%** from wells that never
+  fell below **83.0%**. Integrating that curve would silently fold the
+  extrapolation into the area for **a quarter of the screen**, and AUC would
+  stop being a measurement. Integrating the observed points means AUC reports
+  only what the wells actually read. Medians rather than means, so one bad
+  replicate cannot drag the summary. Log concentration rather than raw,
+  because a serial dilution is geometric: on a raw axis the top dose dominates
+  the area and the entire low-dose half of the series is compressed into
+  almost nothing.
+- **This does mean the pipeline reduces the data twice, and AUC is the
+  descriptive one.** The 4PL is fitted on **every individual well**
+  (`_observations`); AUC integrates **per-dose medians** (`_summarise`). Two
+  reductions of one dataset, so AUC and the fitted curve are not guaranteed to
+  agree to the last decimal. That is a real cost and the GDSC convention
+  avoids it. I accept it because the alternative buys agreement by making AUC
+  depend on extrapolated plateaus, and a summary that agrees with the model
+  but not with the wells is the wrong trade in a screen whose purpose is
+  deciding which compounds are real. **AUC here is descriptive, not a model
+  parameter** — that is now stated in the README as well.
+- **The clip is a guard, and it is not free.** Wells above 100% viability are
+  ordinary at the inert end of a dilution series — a well brighter than the
+  vehicle median is noise around the anchor, not growth stimulation. Clipping
+  to [0, 100] stops that noise inflating the area, but it is **one-sided**:
+  values above 100 are pulled down while values below 0 are rare, so AUC is
+  biased **very slightly upward**, toward "no effect", for compounds with a
+  long inert tail. Recorded here rather than left for a reader to find.
+- **AUC is the only place the pipeline clips, and that asymmetry is
+  deliberate.** The fit never sees a clipped value: `_observations` passes raw
+  well viabilities, and the 4PL's `top` parameter is bounded at **200**, so
+  the fit is explicitly permitted to sit above 100%. D17 takes the same
+  position — a well above 100% is normal noise, not a defect. So why clip in
+  one place and not the other? Because the two estimators absorb that noise
+  differently. The fit estimates four parameters from 20-40 wells, so points
+  above 100% are averaged into the `top` estimate and largely cancel. The
+  trapezoid has no such mechanism: it takes each median at face value, and a
+  single noisy point above 100 contributes real area with nothing to offset
+  it. Clipping protects the estimator that cannot defend itself, and leaves
+  alone the one that can.
+- **The real limitation is that it is range-dependent.** Dividing by the
+  tested log span makes AUC the *mean viability across that compound's own
+  tested range*. Olaparib was tested to 30 uM and osimertinib to 1 uM, so
+  their AUCs are not on the same footing. **Safe for ranking MODELS within one
+  compound; not a cross-compound potency measure.** The caveat is in the
+  README, in the schema, and as a DuckDB column comment, so it travels with
+  the database file rather than only with the documentation.
+- **What I would add with more time:** a **fixed-window AUC** alongside this
+  one — choose a concentration window every compound shares and integrate only
+  there. That gives two numbers that each do one job: the range-normalised AUC
+  for ranking models within a compound, and a fixed-window AUC that is
+  genuinely comparable across compounds. Two unambiguous numbers beat one
+  number carrying a footnote, because the footnote does not survive being
+  pasted into a spreadsheet.
+- **Where it's handled:** `pipeline/fit.py::_auc`; `pipeline/database.py`
+  (`dose_response.auc` and its column comment).
 
 ---
 
@@ -586,13 +662,141 @@ Two faults in reporting fitted parameters as if they were measurements.
 - **Trade-offs:** more code than a library wrapper; no confidence intervals
   without extra work.
 
+### A6: Manual edits live in an append-only ledger; the database is a mirror
+
+- **Decision:** every edit made in the app is appended to
+  `outputs/manual_entries.jsonl` as one JSON object per line. The pipeline
+  replays that file at the start of every run. The `audit_log` table and the
+  `manual_exclusions_current` view are **rebuilt from the ledger**, never
+  written to directly.
+- **Options considered:** (a) write the exclusion straight into `well_reads`;
+  (b) a `manual_exclusions` table that the app inserts into and the pipeline
+  reads; (c) an append-only event log replayed into both.
+- **Why (c):** the requirement is that manual edits survive a rebuild, and
+  `database.load()` *unlinks the database file* and recreates it. Anything
+  stored only in DuckDB is destroyed by the next run — (a) and (b) both fail
+  the requirement, and (a) additionally destroys the original reading.
+  Replay also gives undo for free: an exclusion and its later restoration are
+  two events, and latest-wins resolves them. The history is never rewritten,
+  so "who excluded this, and did anyone put it back" is answerable.
+- **What this buys:** the database is disposable. Delete
+  `outputs/organoid.duckdb`, rebuild, and every edit returns.
+  `tests/test_manual_edits.py` asserts exactly that, and a second test asserts
+  the pipeline never deletes a well row.
+- **Trade-offs:** replay cost grows with history (irrelevant at this scale),
+  and a single-process writer with no lock — recorded as a known limitation.
+
+### A7: The app computes nothing; it calls the pipeline
+
+- **Decision:** `pipeline/run.py` was refactored to expose
+  `build(extra_exclusions=..., apply_ledger=...) -> Artifacts`. The app calls
+  it. There is no fitting, normalization or QC code in `app/`.
+- **Why:** a second copy of the 4PL in the display layer is the failure where
+  the app and the pipeline disagree and both look right. The guarantee worth
+  having is not "the app is careful" but "the app *cannot* produce a number a
+  clean rebuild would not". Calling the same function is the only way to get
+  it. A full rebuild takes **2.8 s**, which is what makes this affordable.
+- **Trade-offs:** every edit reruns everything. Wrong at 100× the data; right
+  here, and the reason is recorded rather than assumed.
+
+### A8: Preview before commit, and the preview shows every curve that moves
+
+- **Decision:** committing an exclusion is two steps. **Preview** runs the real
+  pipeline with the candidate edit applied and diffs the result against the
+  current database — every curve whose IC50, Emax or AUC changes, and every QC
+  verdict that flips. Only then is **Commit** offered.
+- **Why:** the consequence of an exclusion is routinely larger than it looks.
+  Excluding one vehicle well on MC384-10233 moves **eight curves**, because the
+  vehicle median is the plate's 100% anchor. An analyst who thinks they are
+  touching one well is wrong, and only showing them can fix that.
+- **Rejected:** previewing only the curve containing the excluded well. That is
+  the intuitive scope and it is precisely the one that hides control wells —
+  the most consequential exclusions there are.
+- **Trade-offs:** two clicks instead of one, and two pipeline runs instead of
+  one.
+
+### A9: Validation is one module, shared by the app and the pipeline
+
+- **Decision:** `pipeline/validation.py` holds every input rule. The app calls
+  it before writing an event; the pipeline calls it again on replay.
+- **Why:** an event that was valid when written can stop being valid — the
+  plate it names may be gone. Validating only at the UI means replay trusts
+  input it can no longer check. Validating in both places with one module means
+  the rules cannot drift apart.
+- **How failures behave:** a refused replay event does not crash the run and is
+  not silently dropped. It raises a flag, is counted in the run summary as
+  `manual edits REFUSED`, and the run continues.
+- **Detail worth recording:** a mistyped model ID is **blocked with near
+  matches offered**, not auto-corrected. Canonicalization that changes what the
+  user typed is shown and requires confirmation. Guessing on a scientist's
+  behalf is how D3 (`ORG-OV-091` → `ORG-OV-019`) would have gone wrong silently.
+
+### A10: A manual exclusion is recorded as unverified, and the pipeline's reason wins
+
+- **Decision:** manual exclusions are stored with `rule = manual_exclude_well`
+  and **`verified = False`**, with the evidence field reading *"bench
+  observation; not checkable from the RLU values, which is why a person
+  recorded it"*. Where the pipeline has already excluded a well for its own
+  verified reason, that reason is kept and the manual one does not overwrite it.
+- **Why:** D12 established that a claim gated on a passing check and a claim
+  nobody can check are different kinds of thing. A human's bench observation is
+  the second kind. Recording it as `verified = True` would launder an
+  unverifiable assertion into the same column as a checked one, and the whole
+  point of that column is that the difference stays visible.
+- **Trade-offs:** none. It costs a column and preserves a distinction.
+
+### A11: The app renders what was measured, never a tidier version of it
+
+- **Decision:** a censored IC50 renders as `> 10 µM`, not as a number; a curve
+  with no usable fit says *no fit*, not blank; an Emax from a curve that never
+  plateaued is labelled; anything touched by a manual edit is marked **EDITED**
+  on screen, in tables **and in CSV exports**; flag codes render as sentences
+  from a catalog in `config/mappings.yaml`.
+- **Why:** every one of these is a place where the honest answer is less
+  convenient than the tidy one. A blank reads as "no effect", a bare code reads
+  as noise, and an export that drops the EDITED marker is how an edited number
+  re-enters an analysis as though it were raw.
+- **Excluded wells are drawn, not dropped** — red outlines on the heatmap, red
+  crosses on the curve. A well that vanishes is indistinguishable from a well
+  that never existed, which is selection bias with no record of itself.
+
+### A12: Two display bugs that the architecture did not prevent
+
+Kept because both were found by querying the data for conditions the app would
+hit, not by using the app — and the second would have been invisible.
+
+- **A crash on 8 of 48 curve selections.** `ORG-BR-045` rows have
+  `plateau_observed = false` *and* `fit_bottom_pct = NULL`, so formatting the
+  plateau note ran `f"{None:.1f}"` and raised. Fixed by guarding on the values
+  rather than on the flag that usually accompanies them.
+- **24 wells drawn off-screen.** The dose-response y-axis was hard-coded to
+  `[-5, 125]`, but the real maximum viability in this dataset is **200.0%**.
+  Every well above 125% was silently outside the plot. This is the same defect
+  as clipping, wearing a different hat: the data was not altered, it was just
+  not shown, and the chart looked completely normal without it. Fixed with a
+  range that stretches to the data. `tests/test_app_display.py` guards both.
+- **What I take from it:** "do not clip values" is not enough as a rule. The
+  axis is part of the pipeline, and a plot that cannot show a value is a plot
+  that has dropped it.
+
+### A13: Grid dimensions and reason catalogs come from config, not from code
+
+- **Decision:** the 16×24 well grid is read from `reader.grid_rows` /
+  `grid_cols`; the exclusion-reason list, the flag sentences and the
+  compound→target map live under `app:` in `config/mappings.yaml`.
+- **Why:** the grid had been hard-coded in two modules while config already
+  declared it — two sources of truth for one fact, and a 96-well plate would
+  have found them. The reason catalog is in config because its eight entries
+  are drawn from defects that actually occurred here, and the next lab's list
+  will differ. None of this should require editing Python.
+
 ---
 
 ## Problems found but not fixed
 
 | Problem | Where | Affects reported results? | What I'd do |
 |---|---|---|---|
-| Multichannel was sticking during CTG addition; replicate rows of the same compound disagree badly — SN-38 rows E and F read 112,891 vs 72,716 (a 55% gap) | MC384-10237, bench notes Sat 11/7 | **Yes** — inflates variance and distorts this plate's fits | Add replicate-row agreement as a QC metric and fail the plate on it. Currently expected to fail on Z′ anyway, so results are flagged, just not for this specific reason |
+| Multichannel was sticking during CTG addition; replicate rows of the same compound disagree badly — SN-38 rows E and F read 112,891 vs 72,716 (a 55% gap) | MC384-10237, bench notes Sat 11/7 | **Yes** — inflates variance and distorts this plate's fits | The check **is** implemented (`qc.py::_replicate_disagreement`, gate `replicate_row_max_gap_pct: 25`), but it does **not** fire here: the plate's worst normalised row gap is **23.6%** (SN-38), just under the gate. The plate fails on Z′ 0.193 regardless, so no reported number is affected — but it fails for the wrong reason. The gate was set by convention, not from the observed spread (the seven reads in this batch sit at 3.0–7.4%). Retune it against that distribution so the dispensing fault is caught on its own evidence. I did not retune it here: a threshold tuned to make one plate fail, on one batch, is fitted to the plate rather than to the assay |
 | Mycoplasma test still pending; flask looked cloudy before seeding | ORG-OV-019 / MC384-10238, bench notes Wed 11/4 | **Unknown** — contamination would invalidate the whole plate | Cannot be resolved from the data. Surface it as a caveat on every ORG-OV-019 result and block release until the result is in |
 | LAYOUT-B provides only **one** vehicle well per row (col 1 rows A–H, col 24 rows I–P), so the per-row artifact test used in D10 rests on n=1 | `plate_layouts.xlsx` LAYOUT-B | Weakens detection, does not change values | The test gave contradictory verdicts on MC384-10236 rows E/F across its two reads, which is itself the evidence it is underpowered. Use a column-neighbour comparison for LAYOUT-B instead |
 | Operator attribution conflicts between sources: the run sheet names RS for 10236/10237, the bench notes say EH seeded them and RS read them | `run_sheet.csv` vs `bench_notes.md` | No | Split the single operator field into seeded_by / treated_by / read_by. Recorded as-is for now with the discrepancy noted |
@@ -609,17 +813,56 @@ Two faults in reporting fitted parameters as if they were measurements.
 
 In priority order:
 
-1. **Replicate-row agreement as a first-class QC metric.** It is the only check
-   that would have caught the MC384-10237 dispensing problem on its own,
-   without the bench note.
+1. **Retune the replicate-agreement gate from the observed spread.** The rule
+   exists and feeds the verdict, but at 25% it misses the one plate it was
+   written for: MC384-10237's worst row gap is 23.6%, and the plate fails on
+   Z′ instead. Healthy reads in this batch sit at 3.0–7.4%, so a gate in the
+   mid-teens would catch the dispensing fault on its own evidence. I left it
+   alone because setting a threshold from a single plate fits the threshold to
+   that plate; with several batches I would set it from the distribution.
 2. **Propagate uncertainty into the results table.** IC50 point estimates
    without confidence intervals invite over-reading, particularly for the
-   censored fits.
-3. **Split the operator field** into seeded / treated / read, which would
+   censored fits. A bootstrap over wells, or a profile-likelihood interval, is
+   the usual addition. **It must be labelled for what it measures:** these are
+   technical replicates on one plate, so the interval will look narrow and
+   will describe **well-to-well noise, not biological repeatability**. An
+   interval that a reader mistakes for the second kind is worse than no
+   interval at all, because it makes a single-plate result look reproducible.
+3. **A goodness-of-fit column.** Nothing in `dose_response` currently says how
+   well the 4PL actually described the wells. An RMSE or residual-based
+   measure would make a poor fit visible in the table itself, rather than only
+   through `fit_note` and the pinned-parameter flag. This is the cheapest of
+   the three and probably the first I would add.
+4. **Multi-start optimisation.** `curve_fit` runs once from a single seeded
+   guess, so a curve can settle in a poor local minimum and report it with no
+   outward sign. Refitting from several starting points and keeping the best
+   residual would make the reported fit the best one found rather than the
+   first one reached. D18 reports pinned parameters, which catches the
+   degenerate cases; it does not catch a merely mediocre optimum.
+5. **Split the operator field** into seeded / treated / read, which would
    resolve the conflict above instead of recording it.
-4. **A plate-level reference control.** Nothing in this batch ties plates to a
+6. **A plate-level reference control.** Nothing in this batch ties plates to a
    common baseline, so cross-plate comparisons rest on the assumption that
    vehicle wells are equivalent across plates.
-5. **Make the bench-note triage a gate.** Today it is advisory; it should block
+7. **Make the bench-note triage a gate.** Today it is advisory; it should block
    a release when a note matches a category that has no corresponding
    annotation, so an unread note cannot pass silently.
+
+On the app specifically:
+
+8. **Let a scientist annotate a well without excluding it.** The single largest
+   gap. Today the only way to record doubt about a well is to drop it, so
+   anyone unwilling to drop it records nothing — and a doubt that goes
+   unrecorded is exactly what A6 through A11 exist to prevent. A `note` event
+   on the existing ledger would cover it; the machinery is already there.
+9. **Real authentication.** The sidebar identity is self-attested. The audit
+   trail is therefore an honest record of a cooperative lab and not evidence
+   against a hostile one, and it should not be mistaken for the second.
+10. **A reviewable QC override.** A plate that fails is failed, and a human who
+    disagrees has to edit `config/mappings.yaml` and rerun. That is auditable
+    but slow, and it pushes a scientific judgment into a config file. An
+    override event — reason required, flagged, never silent — belongs in the
+    ledger beside the exclusions.
+11. **A lock on the ledger.** One Streamlit process appends with no lock. Two
+    simultaneous editors could interleave writes. Not a problem at one user;
+    the first thing to fix at two.

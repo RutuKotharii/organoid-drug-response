@@ -5,9 +5,14 @@ Model: 4-parameter log-logistic, fitted on log10(concentration).
     viability(x) = top + (bottom - top) / (1 + 10 ** ((log_midpoint - x) * hill))
 
     top    = upper plateau, the fitted viability at LOW concentration (~100%)
-    bottom = lower plateau, the fitted viability at HIGH concentration (= the
-             fitted Emax; a drug that only ever kills half the cells has
-             bottom ~ 50 no matter how potent it is)
+    bottom = lower plateau, the fitted viability at HIGH concentration. A drug
+             that only ever kills half the cells has bottom ~ 50 no matter how
+             potent it is. NOT the reported Emax: `emax_viability_pct` is the
+             OBSERVED median at the top dose, and the two part company exactly
+             where `plateau_observed` is false, because a 4PL always returns a
+             bottom whether or not the wells ever reached one (D18). Calling
+             this "the fitted Emax" is how a 21.7% extrapolation once got
+             reported for wells that never read below 83.0%.
 
 TWO DIFFERENT IC50s, AND THIS PIPELINE REPORTS THE ABSOLUTE ONE.
 
@@ -19,11 +24,13 @@ TWO DIFFERENT IC50s, AND THIS PIPELINE REPORTS THE ABSOLUTE ONE.
 
 They coincide only when a drug kills completely (bottom = 0). When it
 plateaus they diverge sharply: on this screen they differ by more than 15%
-on 28 of 40 curves, and by 11x for ORG-LU-022 / trametinib (relative
-0.25 uM vs absolute 2.82 uM, bottom ~ 47%). Reporting the relative IC50
-would make a drug that never kills more than half the cells look as potent
-as one that wipes them out, which is exactly the error that matters in a
-screen whose purpose is picking compounds.
+on 27 of the 29 curves with a measurable IC50. The clearest case is
+ORG-CR-031 / trametinib, whose relative IC50 of 0.32 uM reads as a potent
+drug -- while its Emax is 51.7%, the curve never crosses 50% inside the
+tested range, and the absolute IC50 is censored at >1 uM. Reporting the
+relative IC50 would make a drug that never kills more than half the cells
+look as potent as one that wipes them out, which is exactly the error that
+matters in a screen whose purpose is picking compounds.
 
 The absolute IC50 is reported ONLY when the fitted curve genuinely crosses
 50% inside the tested concentration range. Outside it the value would be an
@@ -57,9 +64,12 @@ HONESTY RULES:
 * AUC is computed from observed points, so it survives a failed fit.
 
 AUC definition: trapezoidal area under viability-vs-log10(concentration),
+using the MEDIAN viability at each tested concentration clipped to [0, 100],
 divided by the width of the tested log range, giving 0-1 where 1 means no
-effect anywhere. Normalising makes compounds comparable only when their
-tested ranges match, so the range is stored alongside.
+effect anywhere. The clip guards against noise-driven values above 100% at
+the inert end of a series; it is one-sided, so it biases AUC marginally
+upward. Normalising makes compounds comparable only when their tested ranges
+match, so the range is stored alongside. See D20 in DECISIONS.md.
 """
 
 from __future__ import annotations
