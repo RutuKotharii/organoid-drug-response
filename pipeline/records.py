@@ -17,6 +17,7 @@ Two ideas, kept deliberately separate:
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 
 
@@ -57,3 +58,45 @@ class Flag:
     @property
     def is_open(self) -> bool:
         return self.requires_confirmation and not self.resolved
+
+
+_log = logging.getLogger(__name__)
+
+
+def log_corrections(corrections: "list[Correction]", *, stage: str) -> None:
+    """Emit one structured log line per correction.
+
+    Challenge 1 requires every data correction to be logged, and warns that
+    silent fixes count against you even when the result is right. Logging at
+    the point each correction is *created* turned out to miss most of them:
+    48 of 51 reached the database without a log line, because only the few
+    narratively interesting ones had a hand-written log call beside them.
+
+    So this logs the collected list instead. Completeness is then structural
+    -- a correction cannot enter the database without passing through here --
+    rather than depending on whoever adds the next correction remembering to
+    log it.
+
+    An UNVERIFIED correction is logged at WARNING: it was claimed by a bench
+    note but the data did not confirm it, which a reader should see at a
+    glance.
+    """
+    for c in corrections:
+        _log.log(
+            logging.INFO if c.verified else logging.WARNING,
+            "data_correction",
+            extra={
+                "event": "data_correction",
+                "stage": stage,
+                "entity": c.entity,
+                "entity_key": c.entity_key,
+                "field": c.field,
+                "old_value": c.old_value,
+                "new_value": c.new_value,
+                "rule": c.rule,
+                "reason": c.reason,
+                "citation": c.citation,
+                "verification": c.verification,
+                "verified": c.verified,
+            },
+        )

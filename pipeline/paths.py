@@ -23,6 +23,17 @@ OUTPUTS = ROOT / "outputs"
 CURATED_DB = OUTPUTS / "organoid.duckdb"
 SQL_OUTPUTS = OUTPUTS / "sql"
 
+# The app's append-only ledger of manual edits.
+#
+# It lives OUTSIDE the curated database on purpose. `database.load()` deletes
+# and recreates organoid.duckdb on every run, so anything kept in that file is
+# destroyed by the next rebuild -- which is exactly the "hours of curation lost
+# to a routine rerun" failure the app exists to prevent. The ledger is the
+# durable record; the curated database holds a replayed MIRROR of it, rebuilt
+# from here each time. Nothing in the pipeline may ever write to or delete
+# this file; tests/test_manual_edits.py enforces that as a contract.
+MANUAL_LEDGER = OUTPUTS / "manual_entries.jsonl"
+
 # Report figures are deliverables, not build artifacts: they are committed so
 # a reviewer sees them without running the pipeline, and so the Challenge 3
 # memo can embed a path that renders on GitHub. Everything else the pipeline

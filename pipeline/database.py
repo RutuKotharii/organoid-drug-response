@@ -160,6 +160,12 @@ CREATE TABLE dose_response (
     -- do not rank compounds on it.
     ic50_relative_um   DOUBLE,
     emax_viability_pct DOUBLE,              -- observed median viability at top dose
+    -- AUC: trapezoid over log10(concentration) of median viability clipped
+    -- to [0,100], divided by the log span, so 0-1 with 1 = no effect.
+    -- RANGE-DEPENDENT: it is the mean viability across THAT COMPOUND'S
+    -- tested range. Olaparib was tested to 30 uM and osimertinib to 1 uM, so
+    -- their AUCs are not on the same footing. Safe for ranking MODELS within
+    -- one compound; NOT a cross-compound potency measure.
     auc                DOUBLE,
     -- Fitted 4PL parameters, so any curve can be redrawn without refitting.
     hill_slope         DOUBLE,              -- steepness; positive for a working drug
@@ -210,15 +216,28 @@ CREATE TABLE flags (
     logged_at             TIMESTAMP NOT NULL
 );
 
+-- Every manual edit made in the app, mirrored from the append-only ledger at
+-- outputs/manual_entries.jsonl on each build. The LEDGER is the durable
+-- record -- this file is deleted and recreated every run, so an audit trail
+-- kept only here would vanish on the next rebuild. This table exists so the
+-- history is queryable in one SELECT alongside everything else.
+--
+-- Append-only in the same sense the ledger is: restoring a well appends an
+-- `unexclude_well` row rather than deleting the `exclude_well` row, so the
+-- history of a well is readable in order and nothing is ever rewritten.
 CREATE TABLE audit_log (
-    audit_id     INTEGER PRIMARY KEY,
-    actor        VARCHAR NOT NULL,
-    action       VARCHAR NOT NULL,
-    target       VARCHAR NOT NULL,
-    old_value    VARCHAR,
-    new_value    VARCHAR,
-    reason       VARCHAR NOT NULL,
-    occurred_at  TIMESTAMP NOT NULL
+    audit_id        INTEGER PRIMARY KEY,
+    seq             INTEGER NOT NULL,       -- position in the ledger
+    actor           VARCHAR NOT NULL,       -- initials, as signed in the app
+    actor_name      VARCHAR,                -- optional fuller name
+    action          VARCHAR NOT NULL,       -- exclude_well | unexclude_well | register_run
+    target          VARCHAR NOT NULL,       -- 'MC384-10234:P13' or a barcode
+    plate_barcode   VARCHAR,                -- split out so it joins directly
+    well            VARCHAR,                -- NULL for a registration
+    old_value       VARCHAR,
+    new_value       VARCHAR,
+    reason          VARCHAR NOT NULL,       -- required at entry; never blank
+    occurred_at     TIMESTAMP NOT NULL
 );
 
 -- ---------------------------------------------------------------------------
@@ -268,6 +287,23 @@ SELECT d.model_id, d.compound, f.plate_barcode, f.code, f.severity,
        f.message, f.requires_confirmation
 FROM dose_response d
 JOIN flags f ON position(f.plate_barcode IN d.plate_barcodes) > 0;
+
+-- Which wells are excluded BY HAND right now, after the ledger's latest-wins
+-- replay. audit_log holds the whole history; this resolves it to the state in
+-- force, so nobody has to re-derive 'latest event per well' in SQL and get it
+-- subtly wrong. A well that was excluded and then restored appears in
+-- audit_log twice and here not at all.
+CREATE VIEW manual_exclusions_current AS
+WITH ranked AS (
+    SELECT plate_barcode, well, actor, actor_name, reason, occurred_at, action,
+           ROW_NUMBER() OVER (PARTITION BY plate_barcode, well
+                              ORDER BY seq DESC) AS recency
+    FROM audit_log
+    WHERE well IS NOT NULL
+)
+SELECT plate_barcode, well, actor, actor_name, reason, occurred_at
+FROM ranked
+WHERE recency = 1 AND action = 'exclude_well';
 """
 
 
@@ -275,9 +311,26 @@ def _frame(rows: list[dict]) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def _as_timestamp(raw):
+    """Ledger timestamps are ISO-8601 strings written by the app."""
+    if not raw:
+        return datetime.now()
+    try:
+        return datetime.fromisoformat(str(raw))
+    except ValueError:
+        return datetime.now()
+
+
 def load(*, models, runs, layouts, plates, qc_results, curves,
-         corrections, flags, destination=None) -> dict[str, int]:
-    """Create the database file and load every curated table."""
+         corrections, flags, replay=None, destination=None) -> dict[str, int]:
+    """Create the database file and load every curated table.
+
+    `replay` is the resolved manual-edit ledger. Its events are mirrored into
+    audit_log so the audit trail is queryable here, but the ledger file itself
+    is the durable record and this function must never write to or delete it:
+    this file is unlinked and recreated on every run, and the ledger is what
+    survives that. tests/test_manual_edits.py holds that as a contract.
+    """
     destination = destination or paths.CURATED_DB
     paths.ensure_output_dirs()
     if destination.exists():
@@ -300,8 +353,12 @@ def load(*, models, runs, layouts, plates, qc_results, curves,
             "seeded_on": r.seeded.resolved, "treated_on": r.treated.resolved,
             "read_on": r.read.resolved, "operator": r.operator,
             "status": r.status, "comments": r.comments,
-            "source": f"run_sheet.csv:{r.source_line}",
-            "registered_at": now, "registered_by": "pipeline",
+            # A run entered in the app says so, and by whom. The run sheet's
+            # own rows stay attributed to the pipeline that parsed them.
+            "source": (f"app ({r.operator})" if r.source_line == 0
+                       else f"run_sheet.csv:{r.source_line}"),
+            "registered_at": now,
+            "registered_by": r.operator if r.source_line == 0 else "pipeline",
         } for r in runs]
 
         layout_rows = [{
@@ -393,13 +450,38 @@ def load(*, models, runs, layouts, plates, qc_results, curves,
             "resolved": f.resolved, "logged_at": now,
         } for i, f in enumerate(flags, start=1)]
 
+        # The ledger, mirrored. Built from the SAME replay the pipeline used
+        # to apply the edits, so the audit trail cannot describe one thing
+        # while the results reflect another.
+        audit_rows = []
+        for i, event in enumerate(
+                (replay.events if replay else []), start=1):
+            kind = event.get("event", "")
+            plate = event.get("plate_barcode")
+            well = event.get("well")
+            excluding = kind == "exclude_well"
+            audit_rows.append({
+                "audit_id": i, "seq": event.get("seq", i),
+                "actor": event.get("operator", "?"),
+                "actor_name": event.get("operator_name") or None,
+                "action": kind,
+                "target": f"{plate}:{well}" if well else str(plate),
+                "plate_barcode": plate, "well": well,
+                "old_value": ("False" if excluding else "True")
+                             if well else None,
+                "new_value": ("True" if excluding else "False")
+                             if well else "registered",
+                "reason": event.get("reason", ""),
+                "occurred_at": _as_timestamp(event.get("ts")),
+            })
+
         counts = {}
         for table, rows in [
             ("models", model_rows), ("plate_runs", run_rows),
             ("layout_wells", layout_rows), ("plate_reads", read_rows),
             ("well_reads", well_rows), ("plate_qc", qc_rows),
             ("dose_response", curve_rows), ("corrections", correction_rows),
-            ("flags", flag_rows),
+            ("flags", flag_rows), ("audit_log", audit_rows),
         ]:
             if rows:
                 frame = _frame(rows)                      # noqa: F841 (used by DuckDB)
@@ -426,6 +508,32 @@ def load(*, models, runs, layouts, plates, qc_results, curves,
                     f"INSERT INTO {table} ({cols}) SELECT {cols} FROM frame")
             counts[table] = len(rows)
             log.info("loaded table", extra={"table": table, "rows": len(rows)})
+
+        # Column comments travel with the file, so a scientist who opens the
+        # database without the README still meets the caveats at the point of
+        # use -- which is where they matter.
+        for target, text in [
+            ("dose_response.auc",
+             "Trapezoid over log10(concentration), normalised to the tested "
+             "range: 0-1, 1 = no effect. RANGE-DEPENDENT -- comparable across "
+             "models within one compound, NOT across compounds with different "
+             "tested ranges (olaparib to 30 uM vs osimertinib to 1 uM)."),
+            ("dose_response.ic50_um",
+             "ABSOLUTE IC50: where the fitted curve crosses 50% of vehicle. "
+             "Only a measurement when ic50_qualifier = '='; otherwise it holds "
+             "the range bound the true value lies beyond."),
+            ("dose_response.ic50_relative_um",
+             "Curve inflection point. NOT the reported IC50 and NOT comparable "
+             "across drugs of differing efficacy -- do not rank compounds on it."),
+            ("dose_response.fit_bottom_pct",
+             "Fitted lower plateau. Meaningful ONLY where plateau_observed is "
+             "true; elsewhere the wells never reached it and it is extrapolation."),
+            ("dose_response.emax_viability_pct",
+             "OBSERVED median viability at the top dose. Unlike fit_bottom_pct "
+             "this is always a measurement."),
+        ]:
+            escaped = text.replace("'", "''")   # SQL string literal escape
+            con.execute(f"COMMENT ON COLUMN {target} IS '{escaped}'")
 
         con.execute("CHECKPOINT")
     finally:

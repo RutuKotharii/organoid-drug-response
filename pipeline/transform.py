@@ -207,8 +207,21 @@ def detect_rotation(read: PlateRead, layout: Layout) -> tuple[int | None, str]:
 def build_plate(read: PlateRead, run: PlateRun, layout: Layout,
                 annotations: list[Annotation],
                 *, is_superseded: bool, superseded_reason: str | None,
+                manual_exclusions: dict[str, dict] | None = None,
                 ) -> tuple[PlateData, list[Correction]]:
-    """Join one plate read to its layout, apply verified changes, normalize."""
+    """Join one plate read to its layout, apply verified changes, normalize.
+
+    `manual_exclusions` maps a well address ('P13') to the ledger event that
+    excluded it, replayed from outputs/manual_entries.jsonl. They are applied
+    HERE, in the same place and the same way as every other exclusion, so a
+    hand-excluded well flows through normalization, QC and fitting by exactly
+    the route a pipeline-excluded one does. The app therefore never needs its
+    own copy of any of that arithmetic.
+
+    Addresses are LAYOUT positions, which is what the app displays and what
+    `well_reads` stores -- so on a rotated plate (D1) a technician excluding
+    the well they see on the heatmap excludes the well they meant.
+    """
     corrections: list[Correction] = []
     flags: list[Flag] = list(run.flags)
     n_cols = config.load()["reader"]["grid_cols"]
@@ -283,6 +296,7 @@ def build_plate(read: PlateRead, run: PlateRun, layout: Layout,
         spec = layout.wells[(layout_row, layout_col)]
 
         excluded, reason, citation, evidence = False, None, "", ""
+        rule, verified = "exclude_well", True
         if well_read.token:
             tokens = config.load()["reader"]["tokens"]
             excluded = True
@@ -294,13 +308,33 @@ def build_plate(read: PlateRead, run: PlateRun, layout: Layout,
             excluded = True
             reason, citation, evidence = excluded_rows[layout_row]
 
+        # A well the pipeline already excluded keeps the pipeline's reason:
+        # "the instrument reported an overflow" is a fact about the
+        # measurement, and a later guess at why should not overwrite it. The
+        # manual event still reaches the audit trail through the ledger
+        # mirror, so the technician's action is recorded either way.
+        manual = (manual_exclusions or {}).get(f"{layout_row}{layout_col}")
+        if manual and not excluded:
+            excluded = True
+            rule, verified = "manual_exclude_well", False
+            reason = str(manual.get("reason") or "").strip()
+            who = str(manual.get("operator") or "?")
+            name = str(manual.get("operator_name") or "").strip()
+            citation = (f"app — {who}" + (f" ({name})" if name else "")
+                        + f", {manual.get('ts', '')}")
+            # NOT verified, and the field says why rather than leaving a bare
+            # False. The RLU value of a well with a bubble in it looks like
+            # any other well; that is precisely why a person had to say so.
+            evidence = ("bench observation; not checkable from the RLU "
+                        "values, which is why a person recorded it")
+
         if excluded:
             corrections.append(Correction(
                 entity="well",
                 entity_key=f"{read.plate_barcode}:{layout_row}{layout_col}",
                 field="is_excluded", old_value="False", new_value="True",
-                reason=reason or "", rule="exclude_well",
-                citation=citation, verification=evidence, verified=True,
+                reason=reason or "", rule=rule,
+                citation=citation, verification=evidence, verified=verified,
             ))
 
         plate.wells.append(Well(
