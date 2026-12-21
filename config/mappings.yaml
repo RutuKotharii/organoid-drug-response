@@ -96,6 +96,9 @@ well_types:
 reader:
   grid_rows: 16 # A-P
   grid_cols: 24
+  # Every packet export reads in RLU. An export in other units is refused,
+  # because its numbers cannot be normalized against the same controls.
+  units: RLU
 
   # Orientation corrections the pipeline may apply when a plate's control
   # wells are provably not where the layout says they are.

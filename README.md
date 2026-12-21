@@ -365,6 +365,9 @@ anything that would cause trouble later:
 
 - a file that is not a reader export, is cut off mid-plate, is empty, is not
   plain text, or is over 5 MB (a real export is under 10 KB);
+- a plate with no Plate ID or read time, a grid not numbered 1 to 24,
+  readings that are negative or not numbers (`nan`, `inf`), or readings in
+  units other than RLU;
 - a plate in it that is not registered -- the pipeline will not guess which
   model a plate belongs to;
 - a read the database already has (same plate, same read time), the same file
@@ -404,6 +407,21 @@ Edits are written to `outputs/manual_entries.jsonl`, an append-only ledger, and
 replayed at the start of every pipeline run. Delete `outputs/organoid.duckdb`
 entirely and rebuild: your exclusions come back. The database is disposable;
 the ledger is not. `tests/test_manual_edits.py` enforces this.
+
+### If something goes wrong
+
+Before **Apply** records anything, the app does a practice run of the edit
+against scratch copies of the ledger and the database. If any part fails, it
+says what went wrong and records nothing. Whatever the reason, an edit that
+would break a rebuild never reaches the ledger, so it cannot break the
+rebuilds after it either.
+
+The database is rebuilt into a separate file and swapped in only when it is
+complete, so a rebuild that fails leaves the previous database, and every
+result in it, exactly as it was. A screen that fails shows the error and
+leaves the rest of the app working. `tests/test_rebuild_failures.py` holds
+all of this, including 20 malformed exports that must each be refused with a
+message or go all the way through.
 
 If a replayed edit no longer makes sense -- the well it names is gone, or the
 pipeline has since excluded it for a reason of its own -- the pipeline does not

@@ -889,6 +889,14 @@ screen it lived on.
   swapped in only once complete, and Apply clears its preview first so a
   failed rebuild cannot record the edit twice.
   `tests/test_rebuild_failures.py` covers it.
+- **Three more malformed exports crashed, found by trying 39 on purpose.**
+  A blank or nonsense Plate ID crashed the upload check, and a grid header
+  numbered 2 to 25 or a `nan` reading passed it and then broke the rebuild.
+  All three are refused now, as are negative readings and units other than
+  RLU. Fixing cases one at a time only covers the cases someone thought of,
+  so **Apply** now also does a practice run of the whole edit against
+  scratch copies first and records nothing if it fails. Every app action
+  reports a failure as a message rather than crashing.
 - **A test overwrote the pipeline's log.** The new app tests configure logging
   the way the app does, which opens `logs/pipeline.jsonl` in write mode and
   would have replaced the log `test_logging_completeness` checks. The tests

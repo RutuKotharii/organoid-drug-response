@@ -20,6 +20,7 @@ from app import charts, db, engine, present
 from pipeline import config, ledger, paths, validation
 from pipeline.fit import four_param_logistic
 
+EDIT_ERROR = "edit_error"       # why the last Apply failed, shown once
 PENDING = "pending_edit"       # session key holding a previewed, uncommitted edit
 
 
@@ -424,6 +425,9 @@ def data_entry() -> None:
     st.header("Data entry")
     if not _require_identity():
         return
+    failure = st.session_state.pop(EDIT_ERROR, None)
+    if failure:
+        st.error(failure)
     exclude_tab, restore_tab, register_tab, upload_tab = st.tabs(
         ["Exclude or flag wells", "Restore or unflag wells",
          "Register a plate run", "Upload a reader export"])
@@ -753,12 +757,9 @@ def _render_pending(origin: str) -> None:
         # Cleared first: if the rebuild below fails, the preview must not
         # stay on screen offering an Apply that would record it a second time.
         _drop_pending()
-        if pending.get("save"):
-            _save_upload(*pending["save"])
-        for event in events:
-            ledger.append(event)
-        with st.spinner("Rebuilding the database…"):
-            engine.rebuild()
+        if not _applied(events, pending.get("save")):
+            _bump()
+            st.rerun()
         _bump()
         st.success("Recorded and applied. Every output now reflects it.")
         st.rerun()
@@ -831,10 +832,11 @@ def _register_run() -> None:
 def _record_registration(value: dict, initials: str) -> None:
     payload = dict(value)
     payload["reason"] = f"run registered at the bench by {initials}"
-    ledger.append(payload)
-    with st.spinner("Rebuilding the database…"):
-        engine.rebuild()
+    applied = _applied([payload])
     _bump()
+    if not applied:
+        st.session_state.pop("pending_registration", None)
+        st.rerun()
     st.success(f"Registered **{payload['plate_barcode']}** "
                f"({payload['model_id']}). It now appears in the run "
                f"register as awaiting a reader export.")
@@ -849,20 +851,28 @@ def _active_uploads() -> dict[str, dict]:
     return ledger.replay(log_refusals=False).uploads
 
 
-def _save_upload(stored_as: str, content: bytes) -> None:
-    """Write the file before the ledger names it, never after.
-
-    If the write fails nothing is recorded. If the ledger write then fails,
-    the file sits unreferenced, and the pipeline ignores any file the ledger
-    does not name.
-    """
-    destination = paths.UPLOADS / stored_as
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    if destination.exists():
-        if destination.read_bytes() == content:
-            return          # re-uploading a withdrawn file: same bytes, kept
-        raise RuntimeError(f"{stored_as} already exists with other content")
-    destination.write_bytes(content)
+def _applied(events: list[dict], save: tuple | None = None) -> bool:
+    """Record and rebuild through engine.apply. Never raises: on any failure
+    the plain-words reason is kept for the top of Data entry, shown after the
+    rerun that clears the old preview off the screen, and False returned."""
+    try:
+        with st.spinner("Checking the edit, then rebuilding the database…"):
+            engine.apply(events, save)
+        return True
+    except engine.NotRecorded as exc:
+        message = ("**This edit could not be applied, so nothing was "
+                   "recorded.** Your data and results are exactly as they "
+                   f"were.\n\nWhat went wrong: {exc}")
+    except engine.RecordedNotBuilt as exc:
+        message = ("**The edit was recorded, but the database could not be "
+                   "rebuilt.** The previous results are still shown and "
+                   "nothing was lost. Press **Rebuild from raw files** in the "
+                   f"sidebar to try again.\n\nWhat went wrong: {exc}")
+    except Exception as exc:        # e.g. the upload could not be saved
+        message = ("**This edit could not be applied, so nothing was "
+                   f"recorded.**\n\nWhat went wrong: {exc}")
+    st.session_state[EDIT_ERROR] = message
+    return False
 
 
 def _upload_export() -> None:

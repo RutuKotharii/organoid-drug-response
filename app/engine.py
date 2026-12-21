@@ -20,8 +20,11 @@ moved.
 from __future__ import annotations
 
 import logging
+import shutil
+import tempfile
+from pathlib import Path
 
-from pipeline import database, logging_setup, run
+from pipeline import database, ledger, logging_setup, paths, run
 
 log = logging.getLogger("app.engine")
 _configured = False
@@ -71,6 +74,87 @@ def commit(built) -> dict:
         curves=built.curves, corrections=built.corrections,
         flags=built.flags, replay=built.replay,
     )
+
+
+class NotRecorded(Exception):
+    """The edit failed its practice run. Nothing was written anywhere."""
+
+
+class RecordedNotBuilt(Exception):
+    """The edit is recorded but the rebuild after it failed; the previous
+    database is still in place."""
+
+
+def save_upload(stored_as: str, content: bytes) -> None:
+    """Write the file before the ledger names it, never after.
+
+    If the write fails nothing is recorded. If the ledger write then fails,
+    the file sits unreferenced, and the pipeline ignores any file the ledger
+    does not name.
+    """
+    destination = paths.UPLOADS / stored_as
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        if destination.read_bytes() == content:
+            return          # re-uploading a withdrawn file: same bytes, kept
+        raise RuntimeError(f"{stored_as} already exists with other content")
+    destination.write_bytes(content)
+
+
+def practice(events: list[dict], save: tuple | None = None) -> None:
+    """Do everything recording these events would do -- replay, build, write
+    a database -- against scratch copies, and raise if any of it fails.
+
+    Validation catches the problems someone thought of. This catches the
+    rest: an edit that would break the next rebuild is refused before it is
+    in the ledger, where it would be replayed, and fail, on every rebuild
+    after it.
+    """
+    with preview_context(), tempfile.TemporaryDirectory() as tmp:
+        scratch = Path(tmp)
+        scratch_ledger = scratch / "ledger.jsonl"
+        if paths.MANUAL_LEDGER.exists():
+            shutil.copyfile(paths.MANUAL_LEDGER, scratch_ledger)
+        for event in events:
+            ledger.append(event, path=scratch_ledger)
+        staged = {}
+        if save:
+            stored_as, content = save
+            staged[stored_as] = scratch / "staged_upload"
+            staged[stored_as].write_bytes(content)
+        built = run.build(ledger_path=scratch_ledger, staged_files=staged)
+        database.load(
+            models=built.models, runs=built.runs, layouts=built.layouts,
+            plates=built.plates, qc_results=built.qc_results,
+            curves=built.curves, corrections=built.corrections,
+            flags=built.flags, replay=built.replay,
+            destination=scratch / "practice.duckdb")
+
+
+def apply(events: list[dict], save: tuple | None = None) -> None:
+    """Record an edit and rebuild -- only if a practice run of exactly that
+    succeeds first.
+
+    Raises NotRecorded if the practice failed (nothing written), or
+    RecordedNotBuilt if the real rebuild failed afterwards (the edit is in
+    the ledger, the previous database is untouched).
+    """
+    try:
+        practice(events, save)
+    except Exception as exc:
+        log.exception("edit refused: practice run failed",
+                      extra={"event": "edit_refused", "error": str(exc)})
+        raise NotRecorded(str(exc)) from exc
+    if save:
+        save_upload(*save)
+    for event in events:
+        ledger.append(event)
+    try:
+        rebuild()
+    except Exception as exc:
+        log.exception("rebuild after edit failed",
+                      extra={"event": "rebuild_failed", "error": str(exc)})
+        raise RecordedNotBuilt(str(exc)) from exc
 
 
 def rebuild() -> dict:

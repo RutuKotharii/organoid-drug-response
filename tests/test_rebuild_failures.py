@@ -17,6 +17,8 @@ Each layer now holds on its own:
 
 from __future__ import annotations
 
+import logging
+
 import duckdb
 import pytest
 
@@ -34,7 +36,23 @@ def scratch(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "MANUAL_LEDGER", tmp_path / "ledger.jsonl")
     monkeypatch.setattr(paths, "UPLOADS", tmp_path / "uploads")
     monkeypatch.setattr(paths, "CURATED_DB", tmp_path / "organoid.duckdb")
-    return tmp_path
+    # engine.practice switches on the app's logging; it must write to a
+    # scratch log, or it appends to the real one test_logging_completeness
+    # checks, and stays installed for every test after this one.
+    monkeypatch.setattr(paths, "PIPELINE_LOG", tmp_path / "pipeline.jsonl")
+    from app import engine
+    monkeypatch.setattr(engine, "_configured", False)
+    root = logging.getLogger()
+    saved, level = list(root.handlers), root.level
+    yield tmp_path
+    for handler in list(root.handlers):
+        if handler not in saved:
+            root.removeHandler(handler)
+            handler.close()
+    for handler in saved:
+        if handler not in root.handlers:
+            root.addHandler(handler)
+    root.setLevel(level)
 
 
 def _load(built):
@@ -98,3 +116,115 @@ def test_a_failed_load_leaves_the_previous_database_whole(scratch):
     finally:
         con.close()
     assert [p.name for p in scratch.iterdir() if "building" in p.name] == []
+
+
+# --------------------------------------------------------------------------
+# malformed exports: refused with a message, or loaded cleanly -- never a crash
+# --------------------------------------------------------------------------
+
+import re  # noqa: E402
+
+from app import engine  # noqa: E402
+
+
+def _lines(plate=NEW_PLATE):
+    return _export(plate).decode().splitlines()
+
+
+def _join(lines):
+    return ("\n".join(lines) + "\n").encode()
+
+
+def _replace(prefix, new):
+    return _join([new if l.startswith(prefix) else l for l in _lines()])
+
+
+def _drop(prefix):
+    return _join([l for l in _lines() if not l.startswith(prefix)])
+
+
+def _cells(letter, value):
+    def fix(l):
+        if not re.match(rf"^{letter}\t", l):
+            return l
+        c = l.split("\t")
+        return "\t".join([c[0]] + [value] * (len(c) - 1))
+    return _join([fix(l) for l in _lines()])
+
+
+MALFORMED = {
+    # refused at upload, each with its own message
+    "blank Plate ID": (_replace("Plate ID:", "Plate ID: "), "Plate ID"),
+    "nonsense Plate ID": (_replace("Plate ID:", "Plate ID: ???"), "not a plate barcode"),
+    "no Plate ID line": (_drop("Plate ID:"), "Plate ID"),
+    "column header 2-25": (_replace("<>", "<>\t" + "\t".join(map(str, range(2, 26)))), "1 to 24"),
+    "nan readings": (_cells("A", "nan"), "not a reading"),
+    "inf readings": (_cells("A", "inf"), "not a reading"),
+    "negative readings": (_cells("A", "-500"), "negative"),
+    "units RFU": (_replace("Units:", "Units: RFU"), "RFU"),
+    "no read time": (_drop("Read Time:"), "Read Time"),
+    "garbage read time": (_replace("Read Time:", "Read Time: yesterday"), "Read Time"),
+    "missing row": (_join([l for l in _lines() if not l.startswith("P\t")]), "grid rows"),
+    "text readings": (_cells("A", "abc"), "neither a number"),
+    "blank readings": (_cells("A", ""), "neither a number"),
+    "only a header": (b"LumiScan 9000 Data Export\n", "no plates"),
+    "binary junk": (b"\x00\x01\x02" * 100, None),
+}
+
+ACCEPTED = {
+    "Windows line endings": _join(_lines()).replace(b"\n", b"\r\n"),
+    "byte-order mark": b"\xef\xbb\xbf" + _join(_lines()),
+    "no chamber temperature": _drop("Chamber Temp"),
+    "no units line": _drop("Units:"),
+    "all zeros": _join([re.sub(r"\t\d+", "\t0", l) if re.match(r"^[A-P]\t", l)
+                        else l for l in _lines()]),
+}
+
+
+@pytest.mark.parametrize("case", sorted(MALFORMED))
+def test_a_malformed_export_is_refused_with_a_message(case):
+    content, says = MALFORMED[case]
+    result = _validate(content, registered_barcodes=[NEW_PLATE])
+    assert not result.ok, case
+    if says:
+        assert any(says in m for m in result.messages()), result.messages()
+
+
+@pytest.mark.parametrize("case", sorted(ACCEPTED))
+def test_an_odd_but_valid_export_goes_all_the_way_through(case, scratch):
+    """Accepted at the screen, so it must survive a full practice rebuild."""
+    _register()
+    result = _validate(ACCEPTED[case], registered_barcodes=[NEW_PLATE])
+    assert result.ok, result.messages()
+    event = result.value["event"]
+    engine.practice([event], save=(event["stored_as"], ACCEPTED[case]))
+
+
+# --------------------------------------------------------------------------
+# the practice run: an edit that would break a rebuild is never recorded
+# --------------------------------------------------------------------------
+
+def test_an_edit_whose_practice_fails_is_not_recorded(scratch, monkeypatch):
+    _load(run.build())
+
+    def broken_load(**kwargs):
+        raise RuntimeError("disk on fire")
+    monkeypatch.setattr(database, "load", broken_load)
+    with pytest.raises(engine.NotRecorded, match="disk on fire"):
+        engine.apply([{"event": "exclude_well", "plate_barcode": "MC384-10233",
+                       "well": "G5", "reason": "bubble", "operator": "QA"}])
+    assert not paths.MANUAL_LEDGER.exists()
+    con = duckdb.connect(str(paths.CURATED_DB), read_only=True)
+    try:
+        assert con.execute("SELECT count(*) FROM plate_reads").fetchone() == (7,)
+    finally:
+        con.close()
+
+
+def test_the_practice_run_leaves_the_real_ledger_and_database_alone(scratch):
+    _load(run.build())
+    before = paths.CURATED_DB.stat().st_mtime_ns
+    engine.practice([{"event": "exclude_well", "plate_barcode": "MC384-10233",
+                      "well": "G5", "reason": "bubble", "operator": "QA"}])
+    assert not paths.MANUAL_LEDGER.exists()
+    assert paths.CURATED_DB.stat().st_mtime_ns == before

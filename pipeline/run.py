@@ -137,7 +137,7 @@ def _read_uploads(active: dict[str, dict], staged: dict,
             continue
         try:
             parsed = parse_reader.parse_file(path)
-        except parse_reader.ReaderParseError as exc:
+        except Exception as exc:    # any failure costs this upload, not the build
             _skip("upload_unreadable",
                   f"uploaded export {stored_as} could not be read: {exc}")
             continue
@@ -161,7 +161,8 @@ def _read_uploads(active: dict[str, dict], staged: dict,
 def build(*, extra_exclusions: list[dict] | None = None,
           extra_upload_events: list[dict] | None = None,
           staged_files: dict | None = None,
-          apply_ledger: bool = True) -> Artifacts:
+          apply_ledger: bool = True,
+          ledger_path=None) -> Artifacts:
     """Run every stage except the load, and return the results in memory.
 
     `extra_exclusions` are candidate edits that are NOT in the ledger: the app
@@ -172,6 +173,9 @@ def build(*, extra_exclusions: list[dict] | None = None,
     `extra_upload_events` does the same for an upload or a withdrawal, and
     `staged_files` maps an upload's stored_as to the not-yet-saved file the
     preview should read in its place.
+
+    `ledger_path` reads the edit history from another file. The app uses it
+    to try an edit against a scratch copy of the ledger before recording it.
     """
     out = Artifacts()
 
@@ -198,7 +202,8 @@ def build(*, extra_exclusions: list[dict] | None = None,
     # that has been read, including one whose export arrived by upload.
     active_uploads: dict[str, dict] = {}
     if apply_ledger:
-        active_uploads = dict(ledger.replay(log_refusals=False).uploads)
+        active_uploads = dict(ledger.replay(path=ledger_path,
+                                            log_refusals=False).uploads)
     for candidate in (extra_upload_events or []):
         if candidate.get("event") == "withdraw_export":
             active_uploads.pop(candidate.get("stored_as"), None)
@@ -241,6 +246,7 @@ def build(*, extra_exclusions: list[dict] | None = None,
     replay = ledger.Replay()
     if apply_ledger:
         replay = ledger.replay(
+            path=ledger_path,
             known_models=list(models), known_layouts=list(layouts),
             known_plates={r.plate_barcode for r in reads},
             existing_barcodes=[r.plate_barcode for r in runs],

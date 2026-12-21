@@ -21,10 +21,14 @@ thing the app writes is the manual-edit ledger.
 
 from __future__ import annotations
 
+import logging
+
 import streamlit as st
 
 from app import db, engine, screens
 from pipeline import paths, validation
+
+log = logging.getLogger("app.main")
 
 st.set_page_config(page_title="Organoid Screening", page_icon="🧫",
                    layout="wide")
@@ -70,12 +74,18 @@ def sidebar() -> str:
         "**New reader export?** Upload it under **Data entry → Upload a "
         "reader export**. Rebuild reruns the pipeline from the raw files.")
     if st.sidebar.button("Rebuild from raw files", use_container_width=True):
-        with st.spinner("Running the pipeline…"):
-            engine.rebuild()
-        st.session_state["data_version"] = \
-            st.session_state.get("data_version", 0) + 1
-        st.sidebar.success("Rebuilt.")
-        st.rerun()
+        try:
+            with st.spinner("Running the pipeline…"):
+                engine.rebuild()
+        except Exception as exc:
+            log.exception("rebuild failed", extra={"error": str(exc)})
+            st.sidebar.error("**Rebuild failed.** The previous database is "
+                             f"still in place and nothing was lost.\n\n{exc}")
+        else:
+            st.session_state["data_version"] = \
+                st.session_state.get("data_version", 0) + 1
+            st.sidebar.success("Rebuilt.")
+            st.rerun()
 
     ledger_note = ("no manual edits yet" if not paths.MANUAL_LEDGER.exists()
                    else f"{paths.MANUAL_LEDGER.name} in use")
@@ -94,7 +104,18 @@ def main() -> None:
             "…or press **Rebuild from raw files** in the sidebar.")
         return
 
-    SCREENS[choice]()
+    try:
+        SCREENS[choice]()
+    except Exception as exc:
+        # Last line of defence: a screen that fails shows what failed and
+        # leaves the rest of the app usable. Nothing is written on the way
+        # here -- every write goes through engine.apply, which has already
+        # either finished or said why it did not.
+        log.exception("screen failed", extra={"screen": choice,
+                                              "error": str(exc)})
+        st.error(f"**Something went wrong on this screen.** Nothing was "
+                 f"changed, and the other screens still work.\n\n"
+                 f"What went wrong: {exc}")
 
 
 main()

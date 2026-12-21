@@ -278,7 +278,8 @@ def test_flagged_wells_render_on_every_screen(app):
 
 def test_a_failed_rebuild_cannot_be_applied_twice(app, monkeypatch):
     """The preview used to stay on screen when the rebuild after Apply
-    failed, and a second click recorded the same edit again."""
+    failed, and a second click recorded the same edit again. Now the failure
+    is a message, not a crash, and the preview is gone."""
     def failing_rebuild():
         raise RuntimeError("rebuild failed")
     monkeypatch.setattr(engine, "rebuild", failing_rebuild)
@@ -288,7 +289,46 @@ def test_a_failed_rebuild_cannot_be_applied_twice(app, monkeypatch):
         [o for o in options if o.split()[0] == "G5"]).run()
     app.button(key="ex_preview").click().run()
     app.button(key="apply_ex").click().run()
-    assert app.exception                       # the failure is shown...
-    app.run()
-    assert not any(b.key == "apply_ex" for b in app.button)  # ...once
+    _no_crash(app)
+    assert any("could not be rebuilt" in e.value for e in app.error)
+    assert not any(b.key == "apply_ex" for b in app.button)
     assert len(_ledger()) == 1
+
+
+def test_an_edit_that_would_break_the_rebuild_is_refused_on_screen(app, monkeypatch):
+    def broken_load(**kwargs):
+        raise RuntimeError("disk on fire")
+    monkeypatch.setattr(database, "load", broken_load)
+    app.selectbox(key="ex_plate").set_value(PLATE).run()
+    options = app.multiselect(key="ex_wells").options
+    app.multiselect(key="ex_wells").set_value(
+        [o for o in options if o.split()[0] == "G5"]).run()
+    app.button(key="ex_preview").click().run()
+    app.button(key="apply_ex").click().run()
+    _no_crash(app)
+    assert any("nothing was recorded" in e.value for e in app.error)
+    assert _ledger() == []
+
+
+def test_a_failed_rebuild_button_says_so_and_keeps_the_app(app, monkeypatch):
+    def failing_rebuild():
+        raise RuntimeError("rebuild failed")
+    monkeypatch.setattr(engine, "rebuild", failing_rebuild)
+    next(b for b in app.sidebar.button
+         if b.label == "Rebuild from raw files").click().run()
+    _no_crash(app)
+    assert any("Rebuild failed" in e.value for e in app.sidebar.error)
+
+
+def test_a_screen_that_fails_shows_an_error_not_a_crash(app, monkeypatch):
+    from app import db
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("query failed")
+    monkeypatch.setattr(db, "wells", broken)
+    app.sidebar.radio(key="screen").set_value("Plate view").run()
+    _no_crash(app)
+    assert any("Something went wrong on this screen" in e.value
+               for e in app.error)
+    app.sidebar.radio(key="screen").set_value("Overview").run()
+    _no_crash(app)

@@ -23,6 +23,7 @@ a file it has not seen:
 from __future__ import annotations
 
 import logging
+import math
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -99,17 +100,29 @@ def _parse_read_time(raw: str, *, file: str = "") -> datetime | None:
 
 
 def _as_float(raw: str) -> float | None:
+    """A finite number, or None. 'nan' and 'inf' parse as floats in Python
+    but are not readings, and once stored they break the curve fit."""
     try:
-        return float(raw)
+        value = float(raw)
     except ValueError:
         return None
+    return value if math.isfinite(value) else None
 
 
 def _parse_well_value(raw: str, *, plate: str, well: str) -> WellRead:
     """Turn one grid cell into a WellRead, honouring the configured tokens."""
     row_letter, col = re.fullmatch(r"([A-Z])(\d+)", well).groups()
     value = _as_float(raw)
+    if value is None and raw.strip().lower().lstrip("+-") in ("nan", "inf", "infinity"):
+        raise ReaderParseError(
+            f"{plate} well {well}: value {raw!r} is not a reading")
     if value is not None:
+        if value < 0:
+            # Luminescence counts light; a negative number means the file has
+            # been processed (background-subtracted, say), not exported raw.
+            raise ReaderParseError(
+                f"{plate} well {well}: value {raw!r} is negative; a raw "
+                f"luminescence reading cannot be")
         return WellRead(row_letter, int(col), value, None, None, True)
 
     tokens = config.load()["reader"]["tokens"]
@@ -189,6 +202,16 @@ def parse_text(text: str, *, name: str) -> list[PlateRead]:
         if end:
             if current is None:
                 raise ReaderParseError(f"{path.name}:{lineno}: end of plate with no start")
+            if not current.plate_barcode:
+                raise ReaderParseError(
+                    f"{path.name}: plate {current.position_in_file} has no "
+                    f"'Plate ID:' line")
+            expected_units = config.load()["reader"].get("units", "RLU")
+            if current.units and current.units.upper() != expected_units.upper():
+                raise ReaderParseError(
+                    f"{path.name}: plate {current.plate_barcode} is in "
+                    f"{current.units}, not {expected_units}; readings in other "
+                    f"units cannot be put on the same scale")
             if current.read_time is None:
                 # Every downstream step keys a read on (plate, read time):
                 # superseding a re-read, the database's primary key. A plate
@@ -229,10 +252,11 @@ def parse_text(text: str, *, name: str) -> list[PlateRead]:
                     f"{path.name}:{lineno}: grid header has non-numeric column "
                     f"labels: {cells}"
                 ) from None
-            if len(column_numbers) != expected_cols:
+            if column_numbers != list(range(1, expected_cols + 1)):
                 raise ReaderParseError(
-                    f"{path.name}:{lineno}: grid header lists "
-                    f"{len(column_numbers)} columns, expected {expected_cols}"
+                    f"{path.name}:{lineno}: grid header columns are "
+                    f"{column_numbers[:3]}...{column_numbers[-2:]}, expected "
+                    f"1 to {expected_cols} in order"
                 )
             continue
 
@@ -269,7 +293,12 @@ def parse_text(text: str, *, name: str) -> list[PlateRead]:
             current_meta[key] = value
             if key == "Plate ID":
                 current.plate_id_raw = value
-                current.plate_barcode = config.canonical_plate(value)
+                try:
+                    current.plate_barcode = config.canonical_plate(value)
+                except config.UnmappedValueError as exc:
+                    raise ReaderParseError(
+                        f"{path.name}:{lineno}: Plate ID {value!r} is not a "
+                        f"plate barcode ({exc})") from None
                 if current.plate_barcode != value:
                     log.info("canonicalized plate barcode", extra={
                         "file": path.name, "raw": value,
