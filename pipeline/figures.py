@@ -239,6 +239,8 @@ def write_all() -> list:
 
 
 if __name__ == "__main__":
+    # write_all() already logs one "figure written" line per file, so there is
+    # nothing to print here: every path this module emits goes through the
+    # structured logger, like the rest of the pipeline.
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    for p in write_all():
-        print(f"  wrote {p}")
+    write_all()

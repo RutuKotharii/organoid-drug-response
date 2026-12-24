@@ -238,9 +238,13 @@ document where the claim was made and test it against the data.
   fold-changes, the germline match, the thaw count and the rack assignments.
   All sixteen agree. `open_problem/make_figure.py` reads the CSVs and prints
   its derivation, so nothing is typed into the plotting code.
-- **The SQL, against a second implementation.** I re-derived all four queries in
-  pandas from the decisions rather than by translating the SQL — numpy least
-  squares instead of `COVAR_POP`/`VAR_POP`, `groupby`/`sort` instead of window
-  functions — and compared cell by cell. Matching row counts prove nothing; two
-  independent implementations agreeing is the evidence. *(Scratch work, not in
-  the repo.)*
+- **The SQL, against a second implementation** — `sql/crosscheck.py`, which
+  re-derives all four queries in pandas from the decisions rather than by
+  translating the SQL: numpy least squares instead of `COVAR_POP`/`VAR_POP`,
+  `groupby`/`sort` instead of window functions, set algebra instead of
+  anti-joins. Compared cell by cell: **100 checks, 0 failures**. Matching row
+  counts prove nothing; two independent implementations agreeing is the
+  evidence. It earned its keep on the first run — against `q4` it disagreed
+  once, and `q4` was right: my non-canonical-identifier check swept only
+  `drug_response` and missed `org-pa-128` in `variants`. A rule has to run
+  everywhere the column exists, which is the same lesson as item 7.

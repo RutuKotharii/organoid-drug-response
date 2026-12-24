@@ -18,6 +18,18 @@ byte-identical CSVs.
 Exploration that produced the findings:
 `docker compose run --rm sql python exploration/explore_genomics.py`.
 
+**Checked against a second implementation.** `sql/crosscheck.py` re-derives all
+four answers in pandas from the decisions below rather than by translating the
+SQL — numpy least squares in place of `COVAR_POP`/`VAR_POP`, `groupby`/`sort`
+in place of window functions, set algebra in place of anti-joins — and compares
+cell by cell. Matching row counts prove nothing; two implementations written
+by different routes agreeing is the evidence.
+
+```bash
+docker compose run --rm --entrypoint python pipeline sql/crosscheck.py
+# 100 checks, 0 failures - the SQL and this reimplementation agree
+```
+
 ---
 
 ## The shared cleaning chain
