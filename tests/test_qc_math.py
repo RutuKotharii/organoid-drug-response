@@ -43,14 +43,25 @@ def _con():
     return duckdb.connect(str(DB), read_only=True)
 
 
-def _controls(con, plate: str, well_type: str) -> list[float]:
-    """Usable control wells: excluded ones and tokens do not count."""
-    rows = con.execute("""
+def _controls(con, plate: str, well_type: str, read_time=None) -> list[float]:
+    """Usable control wells: excluded ones and tokens do not count.
+
+    A plate can be read more than once -- the packet ships a re-read of
+    MC384-10236, and the app can upload another at any time (A14). Each read
+    carries its own controls and its own 100% anchor, so pooling them would
+    invent a baseline no read actually used. Pass read_time to stay inside
+    one read; omit it only where the question really is about the plate.
+    """
+    sql = """
         SELECT raw_rlu FROM well_results
         WHERE plate_barcode = ? AND well_type = ?
           AND NOT is_excluded AND raw_rlu IS NOT NULL
-    """, [plate, well_type]).fetchall()
-    return [r[0] for r in rows]
+    """
+    args = [plate, well_type]
+    if read_time is not None:
+        sql += " AND read_time = ?"
+        args.append(read_time)
+    return [r[0] for r in con.execute(sql, args).fetchall()]
 
 
 # --------------------------------------------------------------------------
@@ -95,26 +106,34 @@ def test_stored_viability_matches_the_formula_recomputed_from_raw_wells():
     """Every well on a real plate, recomputed longhand from its own controls."""
     con = _con()
     try:
-        vehicle = _controls(con, PLATE, "vehicle")
-        kill = _controls(con, PLATE, "positive_control")
-        assert vehicle and kill
+        reads = [r[0] for r in con.execute("""
+            SELECT DISTINCT read_time FROM well_results
+            WHERE plate_barcode = ? ORDER BY read_time
+        """, [PLATE]).fetchall()]
+        assert reads, f"no reads for {PLATE}"
 
-        vehicle_median, kill_median = st.median(vehicle), st.median(kill)
-        span = vehicle_median - kill_median
-        assert span > 0, "vehicle must read brighter than kill"
+        for read_time in reads:
+            vehicle = _controls(con, PLATE, "vehicle", read_time)
+            kill = _controls(con, PLATE, "positive_control", read_time)
+            assert vehicle and kill
 
-        rows = con.execute("""
-            SELECT well_row || well_col, raw_rlu, viability_pct
-            FROM well_results
-            WHERE plate_barcode = ? AND raw_rlu IS NOT NULL
-              AND viability_pct IS NOT NULL
-        """, [PLATE]).fetchall()
-        assert len(rows) > 300, "expected most of a 384-well plate"
+            vehicle_median, kill_median = st.median(vehicle), st.median(kill)
+            span = vehicle_median - kill_median
+            assert span > 0, "vehicle must read brighter than kill"
 
-        for well, raw, stored in rows:
-            expected = 100.0 * (raw - kill_median) / span
-            assert stored == pytest.approx(expected, rel=1e-9), (
-                f"{well}: stored {stored} but the formula gives {expected}")
+            rows = con.execute("""
+                SELECT well_row || well_col, raw_rlu, viability_pct
+                FROM well_results
+                WHERE plate_barcode = ? AND read_time = ?
+                  AND raw_rlu IS NOT NULL AND viability_pct IS NOT NULL
+            """, [PLATE, read_time]).fetchall()
+            assert len(rows) > 300, "expected most of a 384-well plate"
+
+            for well, raw, stored in rows:
+                expected = 100.0 * (raw - kill_median) / span
+                assert stored == pytest.approx(expected, rel=1e-9), (
+                    f"{well} @ {read_time}: stored {stored} but this read's "
+                    f"own controls give {expected}")
     finally:
         con.close()
 

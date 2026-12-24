@@ -1391,10 +1391,21 @@ In priority order:
 
 ### On the app specifically
 
-A separate list, ordered by what a working scientist would feel first. Every
-one is an event type or a widget on machinery that already exists; none needs
-a redesign. Two earlier entries have since been built — flagging (**A16**) and
-multi-well exclusion (**A13**).
+**The app is interactive to read and not to act on, and closing that gap is
+the thing I would do first.** Every chart is Plotly (`app/charts.py`), so a
+scientist can already hover a well on the plate heatmap, zoom a dose-response
+curve and read a value straight off it — but to *do* anything about that well
+they must leave the chart and find it again in a `selectbox`. Reading happens
+on the figure, acting happens in a dropdown, and the gap between the two is
+exactly where the wrong well gets picked. This is wiring rather than a
+redesign: `streamlit==1.40.2` already ships `st.plotly_chart(..., on_select=)`,
+and the exclusion path behind it (preview, reason, ledger append, rebuild)
+would not change at all. Items 1, 2 and 4 below are that same idea in three
+places.
+
+The rest, ordered by what a working scientist would feel first. Every one is an
+event type or a widget on machinery that already exists. Two earlier entries
+have since been built — flagging (**A16**) and multi-well exclusion (**A13**).
 
 | # | What to add | Why it matters |
 |---|---|---|
