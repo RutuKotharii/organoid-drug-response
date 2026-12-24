@@ -362,6 +362,45 @@ def build_plate(read: PlateRead, run: PlateRun, layout: Layout,
             severity="info",
             message=superseded_reason or "superseded by another read of this plate",
         ))
+
+    # --- evidence for note-driven flags ---
+    #
+    # A `flag` annotation is raised by parse_run_sheet, which runs before the
+    # layout is joined and before anything is normalized, so it cannot carry
+    # the numbers behind it. Here both are available, so any flag whose
+    # annotation names a `verified_by` check gets that check run and its
+    # evidence recorded.
+    #
+    # The flag is NOT gated on the result, and that is the deliberate
+    # difference from a Correction. A correction CHANGES data and is applied
+    # only when the data confirms it; a flag changes nothing and only warns,
+    # so suppressing it when a threshold happens not to trip would delete a
+    # caveat a human wrote down. What the check decides is what the evidence
+    # SAYS -- confirmed, or "the gap is real but below the gate" -- never
+    # whether the reader is told.
+    for annotation in for_plate(annotations, read.plate_barcode, "flag"):
+        check = annotation.payload.get("verified_by")
+        code = annotation.payload.get("code", "unspecified")
+        if not check:
+            continue
+        result = verification.run_check(
+            check,
+            verification.VerificationContext(
+                plate_barcode=read.plate_barcode, layout=layout, read=read,
+                payload=annotation.payload,
+            ),
+        )
+        for flag in flags:
+            if flag.code == code and not flag.verification:
+                flag.verification = result.evidence
+        log.log(
+            logging.INFO if result.passed else logging.WARNING,
+            "flag evidence computed",
+            extra={"plate": read.plate_barcode, "code": code,
+                   "check": check, "confirmed": result.passed,
+                   "verification": result.evidence, **result.values},
+        )
+
     plate.flags = flags
     return plate, corrections
 

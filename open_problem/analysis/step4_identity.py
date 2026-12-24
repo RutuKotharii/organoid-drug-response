@@ -1,6 +1,9 @@
 import csv
 from collections import defaultdict
-rows = list(csv.DictReader(open('/Users/RUTUJKOTHARI/Documents/compbio-takehome/data/open_problem/sequencing_snapshots.csv')))
+import os as _os
+DATA_DIR = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), '..', '..',
+                         'data', 'open_problem')
+rows = list(csv.DictReader(open(_os.path.join(DATA_DIR, 'sequencing_snapshots.csv'))))
 g = defaultdict(dict)
 for r in rows: g[(r['gene'],r['protein_change'],r['variant_class'])][r['passage']] = r
 

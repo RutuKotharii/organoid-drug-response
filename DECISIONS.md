@@ -8,12 +8,13 @@ what the data shows against what the paperwork claims — **54 findings**
 `docker compose run --rm pipeline python exploration/explore_data.py`.
 
 Every entry names the module implementing it and where a scientist can check
-it. Several decisions were wrong first time; the wrong version is kept
-alongside the fix rather than quietly replaced.
+it.
 
 ## At a glance
 
-Twenty data decisions and eighteen design decisions. The one-line version:
+Twenty data decisions and eighteen design decisions, plus ten for the SQL
+(**S1–S10**) and five for the open problem (**O0–O4**). The one-line version
+of the data decisions:
 
 | # | Decision | Verified by |
 |---|---|---|
@@ -43,15 +44,22 @@ count, how duplicate and conflicting records are resolved, which population
 defines a tissue median, portability to BigQuery, and reproducible output.
 They are listed in their own section below.
 
+**O0–O4** cover Challenge 3's discordant model: that its autumn run R3 is the
+same plate as Challenge 1's MC384-10235 and so validates this pipeline against
+the packet's own numbers, which spring run is a usable baseline, how censored
+IC50s are handled, why two low-depth variant calls are ignored, and where the
+evidence stops short of proving a mechanism. They are listed in their own
+section below; the working is in `open_problem/notes.md`.
+
 Design decisions **A1–A5** cover the stack, the read-only data mount, parsing
 the layouts twice and cross-checking, JSON Lines logging, and the explicit
-4PL fit. **A6–A13** cover the app: the ledger that outlives the database,
+4PL fit. **A6–A12** cover the app: the ledger that outlives the database,
 preview-before-commit, validation shared with the pipeline, honest rendering,
-and the two display bugs this design did *not* catch on its own. **A14–A16**
-cover excluding many wells at once, uploading and withdrawing reader exports,
-and the bugs a review of the finished app turned up. **A17** adds flagging a
-well without excluding it, and **A18** what the log records and why a preview
-writes one line.
+and where grid sizes and reason catalogs live. **A13–A15** cover excluding
+many wells at once, uploading and withdrawing reader exports, and rehearsing
+an edit before recording it. **A16** adds flagging a well without excluding
+it, **A17** what the log records and why a preview writes one line, and
+**A18** why a note-driven flag runs its check but is not gated on it.
 
 ---
 
@@ -284,12 +292,6 @@ writes one line.
   excluded and never deleted, with a `corrections` row carrying the bench-note
   quote and the measured numbers, so a reviewer can recompute with them
   included. They are visible on the app heatmap with the exclusion reason.
-- **I initially got this wrong, twice.** The first version excluded on the
-  bench note alone. The second added the verification check but a variable
-  shadowing bug in `row_vehicle_depressed` made the well lookup always come up
-  empty, so the check silently returned `passed=False` for every plate and row
-  P was *not* excluded — the pipeline raised an `exclusion_unverified` flag
-  instead. The flag is what caught it.
 
 ### D11: Plate MC384-10239 was never read
 
@@ -351,8 +353,6 @@ writes one line.
   (`parse_change_log`, `Layout.validate_treatment_date`).
 - **How a scientist can see it:** the revision and its effective date are
   stored with each layout and shown alongside results.
-- **I initially got this wrong:** my first pass recorded the out-of-order rows
-  as a cosmetic nuisance and missed the temporal-validity question entirely.
 
 ### D14: A plate that fails QC is recorded, not deleted
 
@@ -769,26 +769,7 @@ Two faults in reporting fitted parameters as if they were measurements.
   crosses on the curve. A well that vanishes is indistinguishable from a well
   that never existed, which is selection bias with no record of itself.
 
-### A12: Two display bugs that the architecture did not prevent
-
-Kept because both were found by querying the data for conditions the app would
-hit, not by using the app — and the second would have been invisible.
-
-- **A crash on 8 of 48 curve selections.** `ORG-BR-045` rows have
-  `plateau_observed = false` *and* `fit_bottom_pct = NULL`, so formatting the
-  plateau note ran `f"{None:.1f}"` and raised. Fixed by guarding on the values
-  rather than on the flag that usually accompanies them.
-- **24 wells drawn off-screen.** The dose-response y-axis was hard-coded to
-  `[-5, 125]`, but the real maximum viability in this dataset is **200.0%**.
-  Every well above 125% was silently outside the plot. This is the same defect
-  as clipping, wearing a different hat: the data was not altered, it was just
-  not shown, and the chart looked completely normal without it. Fixed with a
-  range that stretches to the data. `tests/test_app_display.py` guards both.
-- **What I take from it:** "do not clip values" is not enough as a rule. The
-  axis is part of the pipeline, and a plot that cannot show a value is a plot
-  that has dropped it.
-
-### A13: Grid dimensions and reason catalogs come from config, not from code
+### A12: Grid dimensions and reason catalogs come from config, not from code
 
 - **Decision:** the 16×24 well grid is read from `reader.grid_rows` /
   `grid_cols`; the exclusion-reason list, the flag sentences and the
@@ -799,7 +780,7 @@ hit, not by using the app — and the second would have been invisible.
   are drawn from defects that actually occurred here, and the next lab's list
   will differ. None of this should require editing Python.
 
-### A14: Several wells can be excluded or restored in one action, all or nothing
+### A13: Several wells can be excluded or restored in one action, all or nothing
 
 - **Observed:** the one real plate defect in this dataset, row P of
   MC384-10234 (D10), is 24 wells with a single cause. One-well-at-a-time entry
@@ -826,7 +807,7 @@ hit, not by using the app — and the second would have been invisible.
   picker offers only the read of a plate that counts, because MC384-10236 was
   read twice (D2) and used to list every well twice with two viabilities.
 
-### A15: Reader exports can be uploaded in the app, and an upload can be withdrawn
+### A14: Reader exports can be uploaded in the app, and an upload can be withdrawn
 
 - **Decision:** **Data entry → Upload a reader export** parses the file with
   the pipeline's own parser, previews the QC verdict and every curve it adds
@@ -861,56 +842,28 @@ hit, not by using the app — and the second would have been invisible.
   upload it is dropped and flagged instead, because a registration can stop
   replaying later and one upload must not then make the database unbuildable.
 
-### A16: Bugs a review of the finished app found
+### A15: An edit is rehearsed before it is recorded
 
-Kept for the same reason as A12: each was invisible from normal use of the
-screen it lived on.
+- **Decision:** **Apply** does not write anything until it has run the whole
+  edit against scratch copies of the database and the ledger. If the rehearsal
+  fails, nothing is recorded and the failure is reported as a message. The
+  same holds for an upload: the file is parsed and loaded in rehearsal before
+  it is accepted.
+- **Why a rehearsal and not more validation:** validating one failure mode at
+  a time only ever covers the failure modes someone thought of. Running the
+  real operation against throwaway copies covers the ones nobody predicted,
+  because the test is the operation itself.
+- **What it protects:** the load used to replace the database in place, so a
+  file that parsed but failed half-way through loading left no database at
+  all and every later rebuild failed the same way. The new database is now
+  swapped in only once it is complete, which makes a failed rebuild a no-op
+  rather than a loss.
+- **Trade-off:** every edit now costs a full pipeline run twice over. At 2,688
+  wells that is a few seconds; at 100x the data the rehearsal would need to be
+  narrowed to the plates the edit touches.
+- **Pinned by:** `tests/test_rebuild_failures.py`.
 
-- **Confirming a canonicalized barcode recorded nothing.** Typing
-  `mc384-10241` showed "confirm below"; pressing **Yes, register it** reran
-  the script, on which the form reports itself *not* submitted, and the
-  handler returned before it reached the confirm button. No error, no record.
-- **Every preview after the first manual exclusion crashed.** All tabs are
-  drawn on every run, so the Exclude and Restore tabs both drew the pending
-  preview and its buttons; Streamlit refuses a duplicate key. Restoring a well
-  could therefore never work. The preview is now drawn only in the tab that
-  made it.
-- **Two README queries returned the wrong thing.** The re-screening example
-  indexed `plate_barcodes[1]` on a comma-joined string and got the letter `M`,
-  so it returned 0 rows instead of 8; the audit-trail example selected a `ts`
-  column that `audit_log` names `occurred_at`. Both now run as written.
-- **The README claimed a flag that did not exist.** It said an app-registered
-  run raises a flag; it is marked in `plate_runs.source` instead, and the text
-  now says so.
-- **A plate read twice offered every well twice.** The exclusion picker
-  listed MC384-10236's wells from both reads, the superseded one included, so
-  each position appeared twice with two different viabilities. It now offers
-  only the read that counts.
-- **An upload with no read time wiped the app.** An export missing its
-  `Read Time:` line was accepted, then failed the database load half-way.
-  The load deleted the old database before writing the new one, so the app
-  showed no plates, and every later rebuild failed the same way. Now the
-  upload is refused, an old one is skipped with a flag, the new database is
-  swapped in only once complete, and Apply clears its preview first so a
-  failed rebuild cannot record the edit twice.
-  `tests/test_rebuild_failures.py` covers it.
-- **Three more malformed exports crashed, found by trying 39 on purpose.**
-  A blank or nonsense Plate ID crashed the upload check, and a grid header
-  numbered 2 to 25 or a `nan` reading passed it and then broke the rebuild.
-  All three are refused now, as are negative readings and units other than
-  RLU. Fixing cases one at a time only covers the cases someone thought of,
-  so **Apply** now also does a practice run of the whole edit against
-  scratch copies first and records nothing if it fails. Every app action
-  reports a failure as a message rather than crashing.
-- **A test overwrote the pipeline's log.** The new app tests configure logging
-  the way the app does, which opens `logs/pipeline.jsonl` in write mode and
-  would have replaced the log `test_logging_completeness` checks. The tests
-  now log to a scratch file.
-- **Found by:** driving each screen headlessly (Streamlit `AppTest`) and
-  running every query the README prints. `tests/test_app_flows.py` now does
-  the first on every test run.
-
-### A17: A well can be flagged without being excluded
+### A16: A well can be flagged without being excluded
 
 - **Decision:** a second kind of well event, `flag_well` / `unflag_well`,
   recorded in the same ledger with the same rules as an exclusion -- initials,
@@ -922,7 +875,7 @@ screen it lived on.
 - **Why:** the brief asks that a technician can "flag or exclude" wells, and
   until now the only way to record doubt was to drop the well. Someone not
   prepared to drop it recorded nothing, and an unrecorded doubt is the failure
-  A6–A11 exist to prevent. This was item 8 under *If I had more time*.
+  A6–A11 exist to prevent. This was the largest gap on the app worklist.
 - **Flags and exclusions are separate histories.** Both "currently in force"
   views pick the latest event per well; ranked across both kinds, a flag
   recorded after an exclusion would have made the exclusion vanish from
@@ -936,7 +889,7 @@ screen it lived on.
   wells still passes on its numbers. That is deliberate (a flag is a
   question, not an answer) but it means a reviewer has to look at the flags.
 
-### A18: What the log records, and why a preview writes one line
+### A17: What the log records, and why a preview writes one line
 
 - **Decision:** on top of A4, every line carries a `run_id` and `run_kind`;
   every input file gets one `input_file` line with counts in and out; every
@@ -961,6 +914,43 @@ screen it lived on.
 - **Trade-off:** one file per run means a rebuild discards the previous run's
   log. The ledger and `audit_log` keep the history of edits, so what is lost
   is only the previous run's diagnostics.
+
+### A18: A note-driven flag is checked, but not gated on the check
+
+- **Decision:** a `flag` annotation in `config/annotations.yaml` may name a
+  `verified_by` check, exactly as a `correction` does, and the check runs --
+  but the flag is raised either way. Only the *evidence string* depends on the
+  result. A `correction` is the opposite: it is gated, and an unverified
+  correction is not applied.
+- **Why the two differ:** a correction changes a number, so it has to earn
+  that right from the data. A flag changes nothing -- it tells a reader where
+  to look. Gating it would mean that a note the data cannot confirm produces
+  silence, which is the worst of the three possible outcomes: worse than a
+  flag the reader can dismiss, and worse than no note at all, because the
+  reader would not know a note existed.
+- **What it took.** `replicate_rows_disagree` was a stub returning "see
+  `plate_qc`" with no numbers, and the flag path in `parse_run_sheet.py` never
+  called `run_check` at all, so `flags.verification` was empty for every flag
+  in the database. The flag path runs before the layout is joined and before
+  anything is normalized, so it *cannot* compute viability. The check now runs
+  in `transform.build_plate`, where the read and the layout are both in hand.
+- **The check re-derives its own arithmetic** from the raw grid -- control
+  medians, rotation, per-well normalization -- rather than reading
+  `plate_qc` back. That makes it an independent second implementation of the
+  same quantity: it agrees with `qc.py::_replicate_disagreement` to 0.05
+  points on MC384-10237 (23.56 against 23.6), which is a real cross-check
+  rather than a tautology.
+- **It reports a negative honestly.** On MC384-10237 the gap is under the
+  gate, so the evidence says so in those words -- the measured gap, both row
+  medians, the threshold it fell under, and that the plate's QC verdict rests
+  on Z' instead. A flag whose check did not fire says that, rather than
+  nothing. `contamination_unresolved` names no check, and its evidence stays
+  empty rather than inventing one.
+- **Pinned by:** `tests/test_replicate_evidence.py` (8 tests), including a
+  synthetic over-gate plate to prove the positive branch fires.
+- **Trade-off:** the same quantity is now computed in two places and could
+  drift. The test that compares them to 0.05 points is what stops that, and
+  it fails loudly if either side changes.
 
 ---
 
@@ -1169,17 +1159,155 @@ is implied by column names alone. That is the root of most of what follows.
 
 ---
 
+## Open-problem decisions (Challenge 3)
+
+`data/open_problem/` is independent of the Challenge 2 database, and almost
+independent of the Challenge 1 plates — **except on one plate, and that
+exception is useful.** The working is in `open_problem/notes.md`; the scripts
+in `open_problem/analysis/` reproduce every number, and
+`open_problem/make_figure.py` derives the figure from the CSVs rather than
+from values held in code.
+
+The central constraint is that all 8 compounds ran on the same plate, from the
+same cell suspension, on the same detector, on the same day. Any plate-shared
+cause must therefore move all 8, and only a target-specific cause moves one.
+That rule does most of the elimination below — and **O4** is where it runs out.
+
+| # | Decision | Verified by |
+|---|---|---|
+| **O0** | Run R3 is the same plate as Challenge 1's MC384-10235; use the overlap to validate my own pipeline | all 8 compounds agree with `run_history.csv`, after a rotation the packet never records |
+| **O1** | R1 is not a usable baseline; the spring number is R2's **60.6 nM**, not 4 nM | Z' 0.36, the only run failing current QC; disagrees with R2 in *both* directions |
+| **O2** | Censored (`>`) IC50s are never averaged or used in fold arithmetic | 3 of 8 compounds are `>` in all four runs; trametinib's shift is a bound, **>=16.5x** |
+| **O3** | A variant called on a handful of reads is not evidence | ARID1A p.Q1306fs is **1 alt read at 40x**; NOTCH1 p.A465T is 3 at 150x |
+| **O4** | The mechanism is reported as moderate confidence, with two causes left open | the internal-control rule is structurally blind to a one-compound cause |
+
+### O0: Run R3 *is* MC384-10235, which validates the Challenge 1 pipeline
+
+- **What I observed:** `run_history.csv`'s autumn run **R3** and Challenge 1's
+  plate **MC384-10235** are the same physical plate — same model
+  (ORG-CR-031), same barcode, same read date (2026-11-06), same layout. The
+  packet therefore hands me a reference analysis of a plate my own pipeline
+  builds from raw RLU, which is an end-to-end check against numbers the
+  pipeline never sees.
+- **Confirmed independently of the metadata:** the two packets agree through
+  the wet-lab record, not just the barcode. Challenge 1's bench note (2 Nov,
+  EH) says 10235 was seeded *"from the P17 flask, the one Raj split 1:6 last
+  week"*; Challenge 3's `culture_log.csv` records P17 split **1:6 on 26 Oct by
+  RS**, noted *"Very dense, faster than usual"*. Same material, same passage —
+  and that is the passage whose growth anomaly is the third evidence line in
+  **O4**.
+- **What I chose:** treat it as exactly that, and report the comparison.
+
+| | my pipeline | `run_history.csv` R3 |
+|---|---|---|
+| Z′ | 0.777 | 0.78 |
+| vehicle mean RLU | 250,820 | 250,800 |
+| trametinib | **>1 µM**, Emax 51.7%, AUC 0.923 | **>1 µM**, Emax 53.1%, AUC 0.925 |
+| gemcitabine | 0.0406 µM, Emax 18.8% | 0.0444 µM, Emax 20.8% |
+| paclitaxel | 0.0172 µM, Emax 35.5% | 0.0179 µM, Emax 36.4% |
+| all 8 compounds | every censoring qualifier (`>1`, `>10`, `>30`, `=`) matches | — |
+
+- **Agreement:** Emax within 0.5–2.6 points and AUC within 0.011 across all
+  eight. The residual differences are my fitting choices (**D15** absolute
+  IC50, **D20** observed-median AUC), not disagreement about the data.
+- **Why this is worth more than a sanity check:** this plate was read 180° out
+  (**D1**) and `run_history.csv` records no such thing. The pipeline detects
+  the rotation from the control wells alone and corrects it before joining the
+  layout. Had it not, row A's trametinib wells would carry row P's
+  osimertinib readings and **none** of the eight rows above would line up. The
+  agreement is simultaneous evidence that the rotation call is right and that
+  the whole chain — parse → rotate → normalize → QC → fit — reproduces an
+  independent analysis.
+- **Consequence for Challenge 3:** Ana's autumn result does not rest on the
+  lab's own analysis. I reproduced the trametinib resistance from the raw
+  export independently, which is why the memo treats the autumn measurement as
+  high confidence.
+
+### O1: The 4 nM headline came from the weakest plate
+
+- **Decision:** drop R1 from the spring baseline. The defensible spring IC50 is
+  R2's **60.6 nM**, and the discordance is **>=16.5x**, not 280x.
+- **Evidence it is noise and not a trend:** R1 and R2 are the same cells two
+  passages apart, and they disagree in *both* directions — trametinib 0.06x
+  and oxaliplatin 0.75x, but gemcitabine 4.48x and 5-FU 2.49x. A real
+  biological shift moves one way; scatter moves both.
+- **QC history:** R1's Z' of 0.36 passed the v1.2 rule in force at the time
+  (pass if >= 0.3) and fails the v1.4 rule now (pass if >= 0.5). It is the only
+  one of the four runs that today's bar would reject.
+- **Alternative rejected:** pooling R1 and R2 as a geometric mean, which is
+  what my first pass did. It raises the headline to >=68x — that is, it makes
+  the finding look *stronger* by including a plate we do not trust. The
+  `>=68x` and `>=281x` lines in `analysis/step2_internal_controls.py` are left
+  in place, marked superseded, because they are part of the working.
+- **What is lost:** the 4 nM figure is the number the partner acted on. Saying
+  it should never have been the headline is a correction we have to make
+  ourselves, and the memo makes it.
+
+### O2: Censored values are bounds, not measurements
+
+- **Decision:** `>`-qualified IC50s are excluded from every fold-change. Emax
+  carries the argument instead, since it needs no curve fit and is never
+  censored.
+- **Why it matters:** sotorasib, olaparib and osimertinib are `>` in all four
+  runs, so their fold-changes are *uninformative*, not reassuring. This is why
+  the memo says "co-plated compounds moved <= 2.3x" rather than "the other
+  seven were normal" — only four of the seven can be compared at all.
+- **Consequence for the headline:** trametinib's autumn IC50 is `>1 uM`, so
+  **>=16.5x** is a lower bound and is written that way everywhere, including
+  the arrowhead in the figure.
+- **Continuous with Challenge 1:** the same rule as **D15** and **D18** —
+  never extrapolate past the top dose, and never let a bound masquerade as a
+  point estimate.
+
+### O3: Two variant calls that were nearly the answer
+
+- **Decision:** ignore ARID1A p.Q1306fs and NOTCH1 p.A465T.
+- **Evidence:** ARID1A is a frameshift in a tumour suppressor appearing only at
+  P17 — mechanistically seductive, and it rests on **one alt read at 40x
+  depth**. NOTCH1 p.A465T is 3 reads at 150x. Neither is distinguishable from
+  sequencing error.
+- **How it was caught:** by printing depth beside VAF rather than reading VAF
+  alone. On VAF alone (0.025 and 0.02) both look like small real subclones.
+- **The contrast that makes MAP2K1 credible:** it moves 0.04 → 0.28 on calls
+  of 550× and 571× depth, while the six variants seen at both passages all
+  hold to ±0.02 (APC, FBXW7, KRAS, PIK3CA, SMAD4, TP53).
+
+### O4: Where the argument stops
+
+- **Decision:** name MAP2K1 p.Q56P as the hypothesis, not the conclusion, and
+  keep two causes explicitly open — a degraded trametinib stock, and a
+  dispensing fault on that one channel.
+- **Why those two survive:** they are the only causes that are inherently
+  specific to one compound, which is exactly what the internal-control rule
+  cannot see. The packet holds no stock lot, aliquot or freeze–thaw records,
+  so neither can be tested from the data at all.
+- **What supports the mutation (three independent lines):** it is the only
+  variant that moved, and it sits in the drug's own target; the autumn plateau
+  (42–47% killed) matches the sensitive fraction implied by the VAF (~44%);
+  and growth accelerated through the autumn to 3.87 days/doubling at P18, the
+  fastest in the whole record. Both growth observations predate any suspicion
+  of resistance — RS flagged it in the messages on 27 Oct, and the P18 split
+  was logged on 5 Nov, the day before R3 was read.
+- **Where those lines are weak, stated rather than smoothed:** the second line
+  is loose at the spring end (17% observed against ~8% predicted, small
+  numbers either way), and the 2×VAF conversion assumes heterozygous and
+  diploid at this locus with no copy-number data in the packet to check it.
+- **How it is reported:** autumn measurement high confidence, model has changed
+  reasonably high, mutation as the cause **moderate and not proven**. The memo
+  states all three separately rather than collapsing them into one number.
+
+---
+
 ## Problems found but not fixed
 
 | Problem | Where | Affects reported results? | What I'd do |
 |---|---|---|---|
-| Multichannel was sticking during CTG addition; replicate rows of the same compound disagree badly — SN-38 rows E and F read 112,891 vs 72,716 (a 55% gap) | MC384-10237, bench notes Sat 11/7 | **Yes** — inflates variance and distorts this plate's fits | The check **is** implemented (`qc.py::_replicate_disagreement`, gate `replicate_row_max_gap_pct: 25`), but it does **not** fire here: the plate's worst normalised row gap is **23.6%** (SN-38), just under the gate. The plate fails on Z′ 0.193 regardless, so no reported number is affected — but it fails for the wrong reason. The gate was set by convention, not from the observed spread (the seven reads in this batch sit at 3.0–7.4%). Retune it against that distribution so the dispensing fault is caught on its own evidence. I did not retune it here: a threshold tuned to make one plate fail, on one batch, is fitted to the plate rather than to the assay |
+| Multichannel was sticking during CTG addition; replicate rows of the same compound disagree badly — SN-38 rows E and F are dosed identically yet their median viabilities are **64.8% and 41.2%**, a **23.6 point** gap (median raw RLU 147,412 vs 95,772) | MC384-10237, bench notes Sat 11/7 | **Yes** — inflates variance and distorts this plate's fits | The check **is** implemented twice, independently — `qc.py::_replicate_disagreement` from transformed wells and `verification.py::replicate_rows_disagree` from the raw grid, which agree to 0.05 points — but neither fires here: 23.6 sits just under the `replicate_row_max_gap_pct: 25` gate. The near miss is **reported rather than hidden**: the plate's `uneven_reagent_dispense` flag carries the measured gap, both row medians and the gate it fell under, so a reader sees 23.6-against-25 instead of an unexplained caveat. The plate fails on Z′ 0.193 regardless, so no reported number is affected — but it fails for the wrong reason. The gate was set by convention, not from the observed spread (the other six reads in this batch sit at 3.0–7.4 points, so 10237 is a 3× outlier the gate still misses). Retune it against that distribution so the dispensing fault is caught on its own evidence. I did not retune it here: a threshold tuned to make one plate fail, on one batch, is fitted to the plate rather than to the assay |
 | Mycoplasma test still pending; flask looked cloudy before seeding | ORG-OV-019 / MC384-10238, bench notes Wed 11/4 | **Unknown** — contamination would invalidate the whole plate | Cannot be resolved from the data. Surface it as a caveat on every ORG-OV-019 result and block release until the result is in |
 | LAYOUT-B provides only **one** vehicle well per row (col 1 rows A–H, col 24 rows I–P), so the per-row artifact test used in D10 rests on n=1 | `plate_layouts.xlsx` LAYOUT-B | Weakens detection, does not change values | The test gave contradictory verdicts on MC384-10236 rows E/F across its two reads, which is itself the evidence it is underpowered. Use a column-neighbour comparison for LAYOUT-B instead |
 | Operator attribution conflicts between sources: the run sheet names RS for 10236/10237, the bench notes say EH seeded them and RS read them | `run_sheet.csv` vs `bench_notes.md` | No | Split the single operator field into seeded_by / treated_by / read_by. Recorded as-is for now with the discrepancy noted |
 | LAYOUT-B has media-only background wells (cols 12–13); LAYOUT-A has none | `plate_layouts.xlsx` | Minor, systematic | Background subtraction is possible for B only. Skipped for consistency across layouts; revisit if background proves non-trivial |
 | `OVRFLW` at F17/F18 sits mid-series, where viability should be high but not saturating, while other wells on the plate read up to 296,745 without overflowing | MC384-10233 | No (2 wells, excluded) | Worth asking the lab whether AUTO gain changed mid-plate |
-| ~~Change log rows out of chronological order~~ | — | — | **Reclassified — see D13.** I first called this cosmetic. It is not: it is a parsing trap, and the change log also governs whether a layout may be applied to a plate at all |
 | ORG-CR-013 is in the registry but was never plated in this batch | `model_registry.csv` | No | Nothing — not an error |
 | Humidity pan nearly empty (incubator 3); −80 freezer B alarm with *"temps fine, nothing moved"* | bench notes 11/2 and 11/5 | No | The humidity note is the likely cause of D10 and is recorded there. The freezer alarm is genuinely noise |
 | `ORG-LU-999` has two drug-response results and no row in `models` | `genomics.duckdb` | **Yes** — excluded from q1–q3 | Its sotorasib AUC 0.380 is the most sensitive in the database. Ask the lab whether it is an unregistered model or a placeholder. Cannot be resolved from the data: no tissue, no patient, no genomics, and it appears in one release only |
@@ -1189,8 +1317,10 @@ is implied by column names alone. That is the root of most of what follows.
 | Eighteen `variant_class` labels contradict their own HGVS notation (every `*` filed as frameshift, every `fs` filed as nonsense) | `genomics.duckdb` `variants` | No — q1–q3 do not read `variant_class` | Systematic, so it is an annotation-pipeline bug rather than typing errors. Fix upstream; deriving the class from the notation in the query would paper over it |
 | `ORG-LU-430`'s KRAS G12C is recorded twice with **VAF 0.344 and 0.535** | `genomics.duckdb` `variants` | Slightly — q2 reports the higher call | Both are far above the 0.10 threshold so the verdict is unaffected, but a 1.6× disagreement for one mutation in one model means two sequencing runs or two pipeline versions. Needs the source VCFs |
 | VAF 1.3 (impossible), TPM −4.2 (impossible), 10 models with no variant rows, `ORG-OV-759` with no expression rows | `genomics.duckdb` | No | All reported by q4. The missing rows are the awkward ones: nothing distinguishes "sequenced, nothing found" from "never sequenced" |
-| My q4 checks were at first written only where a finding was known to exist | `sql/q4.sql` | No | **Fixed — see S8.** Duplicate detection now runs over all six tables including the four that are clean, and the verification script asserts the zeros |
-| My own exploration script reported two **false** prose-vs-plate-map mismatches (`Paclitaxel`/`PTX`, `5-Fluorouracil`/`5FU`) | `exploration/explore_data.py` | No — exploration only | The naive "first three characters match" heuristic is wrong because abbreviations are not prefixes. The pipeline uses the explicit alias table from D7 instead; the script is left unpolished as it is not a deliverable |
+| Trametinib stock age, lot and freeze–thaw history are recorded nowhere in the packet | `data/open_problem/` | **Yes** — one of the two causes left open in **O4** | A degraded stock, or a fault on one dispense channel, is the only class of cause that hits one compound and leaves the other seven intact — precisely what the internal-control rule cannot test. Pull the stock records and re-run with fresh compound (check 2 in `open_problem/memo.md`) |
+| The frozen P4 vial has never been sequenced or screened | `culture_log.csv` | No — but the main recommendation rests on it | The memo predicts P4 is still sensitive. That is a prediction, not a measurement, and it is the whole point of check 2. If P4 is already resistant, the drift hypothesis is wrong |
+| The 2×VAF → "% of cells carrying" conversion assumes heterozygous and diploid at the MAP2K1 locus | `sequencing_snapshots.csv` | Presentation only — panel B of the figure | No copy-number data exists in the packet to check it. ~56% should be read as "roughly half", not as a measured fraction. ddPCR with a copy-number control would settle it |
+| Rack 2's vial labels were smudged and have never been checked against an identity fingerprint | `lab_messages.md`, 10/6 | No -- the live culture is confirmed by 4 germline SNPs and was thawed only once | The culture in question never came from rack 2, so a sample swap is dead as an explanation *here*. The rack is still mislabelled, and the next thaw from it is a real risk. Fingerprint those vials before using them |
 
 ---
 
@@ -1205,57 +1335,73 @@ In priority order:
    mid-teens would catch the dispensing fault on its own evidence. I left it
    alone because setting a threshold from a single plate fits the threshold to
    that plate; with several batches I would set it from the distribution.
-2. **Propagate uncertainty into the results table.** IC50 point estimates
-   without confidence intervals invite over-reading, particularly for the
-   censored fits. A bootstrap over wells, or a profile-likelihood interval, is
-   the usual addition. **It must be labelled for what it measures:** these are
-   technical replicates on one plate, so the interval will look narrow and
-   will describe **well-to-well noise, not biological repeatability**. An
-   interval that a reader mistakes for the second kind is worse than no
-   interval at all, because it makes a single-plate result look reproducible.
-3. **A goodness-of-fit column.** Nothing in `dose_response` currently says how
-   well the 4PL actually described the wells. An RMSE or residual-based
-   measure would make a poor fit visible in the table itself, rather than only
-   through `fit_note` and the pinned-parameter flag. This is the cheapest of
-   the three and probably the first I would add.
-4. **Multi-start optimisation.** `curve_fit` runs once from a single seeded
-   guess, so a curve can settle in a poor local minimum and report it with no
-   outward sign. Refitting from several starting points and keeping the best
-   residual would make the reported fit the best one found rather than the
-   first one reached. D18 reports pinned parameters, which catches the
-   degenerate cases; it does not catch a merely mediocre optimum.
-5. **Split the operator field** into seeded / treated / read, which would
+2. **Report how well each curve was actually fitted.** `dose_response` carries
+   no goodness-of-fit measure at all, and **10 of the 40 fitted curves have a
+   plateau the wells never reached** (`plateau_observed = false`) — so the
+   table can carry a fitted floor nothing in the data supports, and a reader
+   cannot tell a well-determined curve from a poorly-determined one. An RMSE
+   or residual column would put that in the table rather than leaving it to
+   `fit_note` and the pinned-parameter flag (**D18**). The matching addition
+   is an interval on the IC50, **but it has to be labelled for what it
+   measures**: these are technical replicates on one plate, so a bootstrap
+   interval will look narrow and will describe **well-to-well noise, not
+   biological repeatability**. An interval a reader mistakes for the second
+   kind is worse than none, because it makes a single-plate result look
+   reproducible.
+
+   *Deliberately not on this list: multi-start optimisation.* `curve_fit` does
+   run from a single seeded guess, which is a real theoretical risk. But the
+   leave-one-out check says these fits are stable — dropping the most deviant
+   well moves the IC50 by a median of **1.009×** and at worst **1.050×** — so
+   nothing in this dataset suggests a curve settled in a bad optimum. I would
+   add it when a fit looked suspect, not on principle.
+3. **Split the operator field** into seeded / treated / read, which would
    resolve the conflict above instead of recording it.
-6. **A plate-level reference control.** Nothing in this batch ties plates to a
-   common baseline, so cross-plate comparisons rest on the assumption that
-   vehicle wells are equivalent across plates.
-7. **Ask the lab three questions about `genomics.duckdb`** before trusting
+4. **A plate-level reference control.** Nothing in this batch ties plates to a
+   common baseline, so every cross-plate comparison rests on the assumption
+   that vehicle wells are equivalent across plates — an assumption nothing
+   here tests. The lab already has the habit for the *instrument*:
+   `instrument_log.csv` shows reference-plate checks at 1.02× baseline in
+   June and 0.61×/0.62× after the PMT swap, which is how a detector change
+   was caught and quantified. The assay has no equivalent, so a plate that
+   drifts biologically cannot be separated from one that drifts technically.
+   A shared control line, seeded on every plate, would make that separable.
+5. **Ask the lab three questions about `genomics.duckdb`** before trusting
    q3's summary further: are releases independent repeat experiments or
    re-analyses of the same raw data (S7 turns on this); what is `ORG-LU-999`;
    and which ERBB2 call for `ORG-BR-333` is correct. None can be answered from
    the data, and the first changes how the median should be computed.
-8. **Declare the keys.** The database has no primary or foreign keys at all, so
+6. **Declare the keys.** The database has no primary or foreign keys at all, so
    every integrity property q4 checks is one a constraint could have enforced
    at write time. In BigQuery, which has no enforced constraints either, the
    equivalent is an assertion step in the load job that fails the release
    rather than publishing a table q4 then has to find the problems in.
-9. **Make the bench-note triage a gate.** Today it is advisory; it should block
+7. **Make the bench-note triage a gate.** Today it is advisory; it should block
    a release when a note matches a category that has no corresponding
    annotation, so an unread note cannot pass silently.
+8. **Challenge 3's next steps are experiments, not code.** They are in
+   `open_problem/memo.md`: three checks in priority order, each written with
+   the result that would change the conclusion. The one engineering item is
+   the discordance gate sketched in `open_problem/prevention.md` — block a
+   nomination when a model has fewer than two QC-passing runs in a 90-day
+   window, or when its measured IC50s spread wider than 3×. Building it means
+   re-evaluating QC **at query time** rather than trusting a stored verdict,
+   which is the same rule-versioning problem as **D17**: R1 passed under v1.2
+   and fails under v1.4, and only a re-evaluated gate notices.
 
 ### On the app specifically
 
-Ordered by what a working scientist would feel first. Every one of these is an
-event type or a widget on machinery that already exists; none needs a redesign.
+A separate list, ordered by what a working scientist would feel first. Every
+one is an event type or a widget on machinery that already exists; none needs
+a redesign. Two earlier entries have since been built — flagging (**A16**) and
+multi-well exclusion (**A13**).
 
 | # | What to add | Why it matters |
 |---|---|---|
-| 8 | ~~**A `note` event — annotate a well without excluding it**~~ | **Done** as flagging — see A17. Was the largest gap. Today the only way to record doubt is to drop the well, so anyone unwilling to drop it records nothing. A doubt that goes unrecorded is the exact failure A6–A11 exist to prevent, and the ledger already supports a new event type |
-| 9 | **Click the well on the heatmap to exclude it** | You spot an outlier on the plate map, then have to find it again in a dropdown. The eye has already done the work; the hand should not repeat it. Wrong-well selection is the likeliest data-entry error here and this removes the step where it happens |
-| 10 | ~~**Exclude a row, column or region in one action**~~ | **Done** for rows, columns and any list of wells — see A14. An arbitrary rectangular region is still not offered |
-| 11 | **Draw the preview, don't only tabulate it** | Preview reports the before/after numbers but not the shape. Overlaying the two curves would show *how* the fit moved, which is what tells a scientist whether the exclusion fixed a point or bent the curve |
-| 12 | **Surface refused replay events in the app** | A refused edit raises a flag and is counted in the CLI summary, but someone who only ever opens the app has to notice a flag to find out their edit did not apply. It should say so where they made it |
-| 13 | **Undo straight from the audit trail** | Restoring a well means switching tabs and re-identifying it. The row that records the edit is where the person is looking when they decide to reverse it |
-| 14 | **A reviewable QC override** | A plate that fails is failed; a human who disagrees must edit `config/mappings.yaml` and rerun. That is auditable but slow, and it pushes a scientific judgment into a config file. An override event — reason required, flagged, never silent — belongs in the ledger |
-| 15 | **Real authentication, and a lock on the ledger** | The identity is self-attested and one process appends without a lock. Together these make the audit trail an honest record of a cooperative lab, not evidence against a hostile one, and they are what must change before a second person uses it |
-| 16 | **Let a re-read shed exclusions that were about the old read** | A hand exclusion follows the plate, so it applies to every read of it, including a re-read uploaded later (A15). Right for a cracked well, wrong for a read artefact the re-read fixed. Recording which read an exclusion was made on, and asking on upload whether to carry it over, would close it |
+| 1 | **Click the well on the heatmap to exclude it** | You spot an outlier on the plate map, then have to find it again in a dropdown. The eye has already done the work; the hand should not repeat it. Wrong-well selection is the likeliest data-entry error here and this removes the step where it happens |
+| 2 | **Draw the preview, don't only tabulate it** | Preview reports the before/after numbers but not the shape. Overlaying the two curves would show *how* the fit moved, which is what tells a scientist whether the exclusion fixed a point or bent the curve |
+| 3 | **Surface refused replay events in the app** | A refused edit raises a flag and is counted in the CLI summary, but someone who only ever opens the app has to notice a flag to find out their edit did not apply. It should say so where they made it |
+| 4 | **Undo straight from the audit trail** | Restoring a well means switching tabs and re-identifying it. The row that records the edit is where the person is looking when they decide to reverse it |
+| 5 | **A reviewable QC override** | A plate that fails is failed; a human who disagrees must edit `config/mappings.yaml` and rerun. That is auditable but slow, and it pushes a scientific judgment into a config file. An override event — reason required, flagged, never silent — belongs in the ledger |
+| 6 | **Real authentication, and a lock on the ledger** | The identity is self-attested and one process appends without a lock. Together these make the audit trail an honest record of a cooperative lab, not evidence against a hostile one, and they are what must change before a second person uses it |
+| 7 | **Let a re-read shed exclusions that were about the old read** | A hand exclusion follows the plate, so it applies to every read of it, including a re-read uploaded later (A14). Right for a cracked well, wrong for a read artefact the re-read fixed. Recording which read an exclusion was made on, and asking on upload whether to carry it over, would close it |

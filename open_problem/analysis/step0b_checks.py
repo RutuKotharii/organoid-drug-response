@@ -1,6 +1,9 @@
 import csv
 from datetime import date
-D='/Users/RUTUJKOTHARI/Documents/compbio-takehome/data/open_problem'
+import os as _os
+DATA_DIR = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), '..', '..',
+                         'data', 'open_problem')
+D=DATA_DIR
 cult=list(csv.DictReader(open(f'{D}/culture_log.csv')))
 runs=list(csv.DictReader(open(f'{D}/run_history.csv')))
 

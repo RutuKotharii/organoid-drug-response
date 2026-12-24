@@ -1,5 +1,8 @@
 import csv
-rows = list(csv.DictReader(open('/Users/RUTUJKOTHARI/Documents/compbio-takehome/data/open_problem/run_history.csv')))
+import os as _os
+DATA_DIR = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), '..', '..',
+                         'data', 'open_problem')
+rows = list(csv.DictReader(open(_os.path.join(DATA_DIR, 'run_history.csv'))))
 seen = {}
 for r in rows: seen.setdefault(r['run_id'], r)
 

@@ -1,7 +1,10 @@
 import csv, math
 from collections import defaultdict
+import os as _os
+DATA_DIR = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), '..', '..',
+                         'data', 'open_problem')
 
-rows = list(csv.DictReader(open('/Users/RUTUJKOTHARI/Documents/compbio-takehome/data/open_problem/run_history.csv')))
+rows = list(csv.DictReader(open(_os.path.join(DATA_DIR, 'run_history.csv'))))
 d = defaultdict(lambda: defaultdict(list))
 for r in rows:
     season = 'spring' if r['screen'].startswith('Spring') else 'autumn'

@@ -1,5 +1,8 @@
 import csv, math
-rows = list(csv.DictReader(open('/Users/RUTUJKOTHARI/Documents/compbio-takehome/data/open_problem/culture_log.csv')))
+import os as _os
+DATA_DIR = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), '..', '..',
+                         'data', 'open_problem')
+rows = list(csv.DictReader(open(_os.path.join(DATA_DIR, 'culture_log.csv'))))
 print("=== STEP 7: Did the cells' growth behaviour change? ===\n")
 print(f"{'date':<13}{'P':<4}{'ratio':<8}{'days':<7}{'doublings':<11}{'days/doubling':<15}{'era'}")
 print("-"*78)

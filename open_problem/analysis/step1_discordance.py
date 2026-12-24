@@ -1,7 +1,10 @@
 import csv, math
 from collections import defaultdict
+import os as _os
+DATA_DIR = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), '..', '..',
+                         'data', 'open_problem')
 
-rows = list(csv.DictReader(open('/Users/RUTUJKOTHARI/Documents/compbio-takehome/data/open_problem/run_history.csv')))
+rows = list(csv.DictReader(open(_os.path.join(DATA_DIR, 'run_history.csv'))))
 
 print("=== STEP 1: What actually changed, trametinib only ===\n")
 hdr = f"{'run':<4}{'screen':<14}{'passage':<9}{'seed':<7}{'Zprime':<8}{'IC50 uM':<12}{'qual':<6}{'Emax%':<8}{'AUC':<7}"

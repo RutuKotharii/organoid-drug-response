@@ -84,6 +84,22 @@ def _control_medians(read, layout, *, rotated: bool) -> tuple[float | None, floa
     return median_for("vehicle"), median_for("positive_control")
 
 
+def _is_rotated(read, layout) -> bool:
+    """Is this read 180 degrees out relative to its layout?
+
+    Decided the same way `controls_inverted` decides it -- vehicle wells must
+    read brighter than kill wells -- so a check that normalizes a plate uses
+    the orientation the pipeline will use. Returns False when neither
+    orientation is sane, leaving the caller to refuse on the control medians.
+    """
+    vehicle, kill = _control_medians(read, layout, rotated=False)
+    if vehicle is not None and kill is not None and vehicle > kill:
+        return False
+    rot_vehicle, rot_kill = _control_medians(read, layout, rotated=True)
+    return (rot_vehicle is not None and rot_kill is not None
+            and rot_vehicle > rot_kill)
+
+
 # --------------------------------------------------------------------------
 # The checks
 # --------------------------------------------------------------------------
@@ -271,14 +287,104 @@ def no_reader_data_exists(ctx: VerificationContext) -> VerificationResult:
 def replicate_rows_disagree(ctx: VerificationContext) -> VerificationResult:
     """Row pairs dosed with the same compound disagree beyond tolerance.
 
-    Each compound occupies a pair of plate rows at identical concentrations,
-    so the two rows are replicates. A large systematic gap between them
-    points at uneven dispensing rather than biology. Evaluated in qc.py,
-    which owns the tolerance; this entry exists so the annotation can name it.
+    Each compound occupies a PAIR of plate rows at identical concentrations,
+    so the two rows are replicates of each other. A large systematic gap
+    between their median viabilities points at uneven dispensing rather than
+    biology, which is what the MC384-10237 note claims.
+
+    Computed here from the read and the layout alone, deliberately NOT read
+    back from `plate_qc`: these checks exist to be independent of the
+    pipeline stage they corroborate, so this one repeats the normalization
+    rather than trusting transform's copy of it. It uses the same tolerance
+    (`qc.replicate_row_max_gap_pct`) so the two cannot drift apart.
+
+    `passed` answers only "does the gap clear the configured gate?". On
+    MC384-10237 it does NOT -- the gap is real and far above the rest of the
+    batch, but sits under the gate -- and the evidence says so in those words
+    rather than reporting a bare False. A flag changes no data, so it is
+    raised either way; what this supplies is the number behind it.
     """
+    gate = config.load()["qc"]["replicate_row_max_gap_pct"]
+    read, layout = ctx.read, ctx.layout
+    if read is None or layout is None:
+        return VerificationResult(
+            "replicate_rows_disagree", False,
+            "no read or layout available to compute replicate agreement",
+            {"replicate_row_max_gap_pct": gate})
+
+    rotated = _is_rotated(read, layout)
+    vehicle, kill = _control_medians(read, layout, rotated=rotated)
+    if vehicle is None or kill is None or vehicle <= kill:
+        return VerificationResult(
+            "replicate_rows_disagree", False,
+            "controls will not support normalization, so replicate rows "
+            "cannot be compared on this read",
+            {"replicate_row_max_gap_pct": gate})
+
+    span = vehicle - kill
+    raw = _raw_by_well(read)
+    n_cols = config.load()["reader"]["grid_cols"]
+
+    # compound -> layout row -> viabilities of its treatment wells
+    by_compound: dict[str, dict[str, list[float]]] = {}
+    for (row, col), spec in layout.wells.items():
+        if spec.well_type != "treatment" or not spec.compound:
+            continue
+        key = _rotate(row, col, n_cols) if rotated else (row, col)
+        if key not in raw:
+            continue
+        viability = 100.0 * (raw[key] - kill) / span
+        by_compound.setdefault(spec.compound, {}).setdefault(row, []).append(
+            viability)
+
+    worst_gap, worst_compound, worst_rows = None, None, {}
+    for compound, rows in by_compound.items():
+        medians = {r: st.median(v) for r, v in rows.items() if v}
+        if len(medians) < 2:
+            continue
+        gap = max(medians.values()) - min(medians.values())
+        if worst_gap is None or gap > worst_gap:
+            worst_gap, worst_compound, worst_rows = gap, compound, medians
+
+    if worst_gap is None:
+        return VerificationResult(
+            "replicate_rows_disagree", False,
+            "no compound on this layout occupies more than one row, so there "
+            "are no replicate rows to compare",
+            {"replicate_row_max_gap_pct": gate})
+
+    detail = ", ".join(f"row {r} {m:.1f}%"
+                       for r, m in sorted(worst_rows.items()))
+    values = {
+        "worst_replicate_gap_pct": round(worst_gap, 2),
+        "worst_replicate_compound": worst_compound,
+        "replicate_row_max_gap_pct": gate,
+        "rotation_applied": rotated,
+        "vehicle_median_rlu": round(vehicle, 1),
+        "kill_median_rlu": round(kill, 1),
+    }
+    for row, median in worst_rows.items():
+        values[f"row_{row}_median_viability_pct"] = round(median, 2)
+
+    if worst_gap > gate:
+        return VerificationResult(
+            "replicate_rows_disagree", True,
+            f"replicate rows for {worst_compound} ({detail}) differ by "
+            f"{worst_gap:.1f} points of viability, above the {gate}-point "
+            f"gate; the rows receive identical doses, so a gap this size is "
+            f"uneven dispensing rather than biology -- the note is confirmed "
+            f"by the data",
+            values)
+
     return VerificationResult(
-        "replicate_rows_disagree", True,
-        "evaluated by the plate QC replicate-agreement check; see plate_qc")
+        "replicate_rows_disagree", False,
+        f"the largest replicate-row disagreement is {worst_gap:.1f} points of "
+        f"viability for {worst_compound} ({detail}), which is BELOW the "
+        f"{gate}-point gate in config/mappings.yaml, so the QC rule does not "
+        f"fire on it. The gap is still the largest in the batch and the note "
+        f"is recorded as a caveat; this plate's QC verdict rests on Z' "
+        f"instead. See 'Problems found but not fixed' in DECISIONS.md",
+        values)
 
 
 CHECKS: dict[str, Callable[[VerificationContext], VerificationResult]] = {

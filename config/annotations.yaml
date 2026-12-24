@@ -75,11 +75,19 @@ plates:
         may have gotten less reagent.
       reason: >-
         Uneven reagent delivery inflates well-to-well variance. The note only
-        PREDICTS a problem; QC is the independent check that decides. Rows E
-        and F are replicates of the same compound (SN-38) yet read 112,891 and
-        72,716, a 55% gap, so the replicate-agreement check fails the plate on
-        the data alone, with or without the note. No specific wells are named,
-        so nothing is excluded.
+        PREDICTS a problem; QC is the independent check that decides, and the
+        data does corroborate it: rows E and F are replicates of the same
+        compound (SN-38) dosed identically, yet their median viabilities are
+        64.8% and 41.2% - a 23.6 point gap, against 3.0-7.4 points on every
+        other read in this batch.
+        BUT THE REPLICATE CHECK DOES NOT FIRE. 23.6 sits under the 25-point
+        gate in mappings.yaml (replicate_row_max_gap_pct), so this plate fails
+        QC on Z' 0.193 instead (vehicle CV 25.1%, kill CV 39.4%) - the right
+        verdict for the wrong reason. The gate was set by convention rather
+        than from the observed spread; retuning it on this one batch would fit
+        the threshold to this one plate, so it is left alone and recorded as
+        open in DECISIONS.md ("Problems found but not fixed").
+        No specific wells are named in the note, so nothing is excluded.
 
   MC384-10238:
     - action: correct_model

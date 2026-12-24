@@ -1,8 +1,11 @@
+import os as _os
+DATA_DIR = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), '..', '..',
+                         'data', 'open_problem')
 """Step 0: merge all five source files into one chronological record.
 Nothing can be reasoned about until the events are in one column."""
 import csv, re, os
 
-D = '/Users/RUTUJKOTHARI/Documents/compbio-takehome/data/open_problem'
+D = DATA_DIR
 ev = []
 
 for r in csv.DictReader(open(f'{D}/culture_log.csv')):

@@ -1,8 +1,11 @@
+import os as _os
+DATA_DIR = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), '..', '..',
+                         'data', 'open_problem')
 """Is R1 a noisy plate? Compare R1 vs R2 (2 passages apart, same density, same
 rule) per compound, then re-baseline the autumn comparison on R2 alone."""
 import csv
 from collections import defaultdict
-rows=list(csv.DictReader(open('/Users/RUTUJKOTHARI/Documents/compbio-takehome/data/open_problem/run_history.csv')))
+rows=list(csv.DictReader(open(_os.path.join(DATA_DIR, 'run_history.csv'))))
 v=defaultdict(dict)
 for r in rows: v[r['compound']][r['run_id']]=(float(r['ic50_um']), r['ic50_qualifier'], float(r['emax_viability_pct']))
 

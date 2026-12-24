@@ -13,6 +13,16 @@ seeding density (T4).
 **Decision required:** which trametinib result is real; whether and how to tell
 the partner before Thursday; what to run next.
 
+**R3 is not just a row in a CSV — I rebuilt it from the raw export.** Autumn
+run R3 is the same physical plate as Challenge 1's **MC384-10235**, so the
+Challenge 1 pipeline reprocesses it from raw RLU and independently reproduces
+`run_history.csv` on all eight compounds (Z′ 0.777 vs 0.78; trametinib `>1 µM`,
+Emax 51.7% vs 53.1%; AUC 0.923 vs 0.925). It does so only after detecting,
+from the control wells alone, that the plate was read **180° out** — something
+`run_history.csv` never records. So the autumn resistance result is confirmed
+outside the lab's own analysis, and the plate that produced it had an
+orientation fault nobody logged. See **O0** in `DECISIONS.md`.
+
 **Approach:**
 1. Merge all five files into one timeline before forming a hypothesis.
 2. List every candidate cause — technical, biological, process — before judging any.

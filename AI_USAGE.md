@@ -2,257 +2,245 @@
 
 ## Tools
 
-Claude Code (Anthropic) in an IDE, for essentially all of the implementation.
-I used it as a pair programmer: I made the judgment calls about the data and
-the design, it wrote the code and ran the checks I asked for. No other AI
-tools.
+| Tool | What I used it for |
+|---|---|
+| **Claude Code** (Anthropic), in an IDE | Essentially all of the implementation, and the structure around it: module layout, the app's screens, the test suite, QC-rule versioning |
+| **Perplexity** | Literature and background — what trametinib and sotorasib target, what an activating MAP2K1 mutation implies for a MEK inhibitor, how Z′ and CTG assays behave |
+| **Phylo** | Breaking a problem into an ordered series of steps before starting, and generating options to react to |
+
+No others. I made the judgment calls about the data and the design; they wrote
+the code, found the background and ran the checks I asked for.
+
+**About 6–8 hours**, against the 6 the brief suggests. The core — pipeline, QC,
+fitting, the DuckDB load, the four required app outputs, the tests — was
+finished and passing before any stretch item started; upload/withdraw,
+multi-well edits, well flagging and the cross-model view came after, in that
+order, and would have been cut in reverse.
 
 ## How I used them
 
-The working pattern was deliberate and consistent: **the AI was not allowed
-to decide anything about the data.** Every judgment call — which plate to
-rotate, which row to exclude, whether to report the absolute or relative
-IC50, which QC rules to keep — was put to me as an explicit question with the
-options and the trade-offs, and I chose. That is why `DECISIONS.md` has 20
-data decisions and 18 design decisions with the alternatives written out:
-those are a record of choices I made, not of code that was generated.
+**Good for speed, coverage and structure.** The AI wrote most of the code
+against a specification I set, which is the only reason a pipeline, an app, a
+test suite, four SQL queries and a written investigation all fit in the time.
+It was also useful on things that are structural rather than scientific: how to
+lay out the app's screens, how to pin a test to a hand-computed number instead
+of to whatever the code currently returns, how to version the QC rules so a
+stored verdict traces to the rule that produced it (**D17**).
 
-I also set a standing rule that no correction could be applied on the
-strength of a bench note alone. Every annotation in `config/annotations.yaml`
-names a check in `pipeline/verification.py`, and the change is applied only
-if that check passes against the data. That architecture was my requirement;
-the AI implemented it.
+**Not good for deciding anything.** Left to itself the model *will* pick an
+option, justify it fluently and move on — and the justification arrives at the
+same confidence whether it is sound or invented. So every judgment call was
+mine, stated before the code was written. `DECISIONS.md` records 20 data, 18
+design, 10 SQL and 5 open-problem decisions with the alternatives spelled out.
+
+**The clearest case is the IC50.** The pipeline reported the *relative* IC50 —
+the curve's own inflection point — while censoring on the *absolute* criterion
+of crossing 50% of vehicle. Nobody had decided that; the two definitions had
+simply been used in different places. On ORG-CR-031 / trametinib the relative
+value is **0.318 µM**, which reads as a potent drug, while the observed Emax is
+**51.7%**, the curve never crosses 50%, and the absolute IC50 is censored at
+**>1 µM**. The two part company by more than 1.15× on **27 of the 29**
+measurable curves. I found it by asking what the IC50 definition actually was
+and where I had agreed to it. The absolute IC50 is now the reported number,
+never extrapolated (**D15**); the censoring rule follows from it (**D18**).
+
+**It overstates by default, and it does not think like a scientist.** This was
+the consistent failure, not an occasional one — a *fitted* plateau reported as
+the observed Emax (item 1), a correlation quoted at "r ≥ 0.9998 for every
+compound" when paclitaxel is **0.727** on the rows the query actually fits, and
+a conflicting gemcitabine row arbitrated by a curve fitted *on gemcitabine*,
+the referee contaminated by the defendant (item 5). None of that is a coding
+mistake; it is reasoning that stops at the first plausible answer.
+
+**A standing rule that came out of it:** no correction is applied on a bench
+note alone. Every annotation in `config/annotations.yaml` names a check in
+`pipeline/verification.py`, and the change applies only if that check passes
+against the data. My requirement; the AI implemented it.
+
+**Challenge 2 — the SQL was written for me, the cleaning was not.** The
+database declares no keys, so every relationship is implied by column names. I
+decided how to resolve that: normalise identifiers before any join (**S1**),
+exclude the model with results but no registry entry (**S2**), arbitrate two
+conflicting rows against a curve fitted only on unsuspect rows (**S4**), define
+a tissue median over all models of the tissue rather than carriers only
+(**S6**). I also required q4's checks be rules over the schema rather than
+lookups of findings we already knew — and had to enforce that twice (items 6
+and 7).
+
+**Challenge 3 — I used it to order the evidence, not to read it.** I asked for
+the timeline across four files laid out in sequence so nothing was missed. The
+decision it forced was mine: whether R1, the spring run at **Z′ 0.36**, counts.
+It passed the rule in force then (v1.2, Z′ ≥ 0.3), fails the rule now (v1.4,
+Z′ ≥ 0.5), and disagrees with R2 in *both* directions. The AI's first pass
+pooled both spring runs for **≥68×**; dropping R1 gives **≥16.5×** — pooling
+made the finding look stronger by leaning on the plate we trust least (items
+9–12).
 
 | Component | Mostly AI / Mixed / Mostly me | Notes |
 |---|---|---|
-| Reader export parser | Mostly AI | I specified the behaviours: read column numbers from the header rather than assuming 1–24, keep both reads of a re-read plate, never coerce a token to a number. |
-| Normalization + QC | Mixed | I set the rules (Z′ ≥ 0.5, vehicle must exceed kill, minimum control wells, no averaging of replicates) and pushed back twice on thresholds that turned out to be unsound. The AI wrote the code and computed the evidence. |
-| Curve fitting | Mixed | The absolute-vs-relative IC50 decision, censoring behaviour and the no-outlier-rejection stance are mine; the 4PL implementation and the leave-one-out stability analysis are the AI's. |
-| Database schema + load | Mostly AI | I specified that failed plates stay in the database as `excluded_plate_failed` rows so a failed assay stays distinguishable from one never run. |
-| App | Mixed | The architecture is mine and was settled before any app code was written: manual edits go to an append-only ledger and the database is a rebuilt mirror of it; the app calls the pipeline's `build()` rather than carrying its own copy of the fitting code; an exclusion is previewed before it is committed, and the preview shows every curve that moves rather than only the one containing the well. I also specified that a manual exclusion is stored `verified=False`, and that a mistyped model ID is refused with near matches offered rather than silently corrected. The AI wrote the Streamlit screens, the charts and the read layer against those requirements. |
-| Challenge 2 SQL | Mixed | Every judgment call is mine and is recorded as S1–S10 in `DECISIONS.md`: normalizing identifiers, excluding the unregistered model, how to resolve two rows that disagree, which population defines a tissue median, and what q4 should report. I also required that q4's checks be rules over the schema rather than lookups of findings we already knew about. The AI wrote the SQL, ran the comparisons I asked for, and built the verification script. |
-| Tests | Mixed | I asked for tests pinned to hand-computed numbers rather than to whatever the code currently returns. `tests/test_qc_math.py` is the result: it recomputes normalization and Z′ longhand and compares against what the pipeline stored. Writing it is what caught the sample-vs-population standard deviation question below. |
+| Reader export parser | Mostly AI | I specified the behaviours: column numbers read from the header, not assumed 1–24; both reads of a re-read plate kept; no token ever coerced to a number. |
+| Normalization + QC | Mixed | I set the rules (Z′ ≥ 0.5, vehicle must exceed kill, minimum control wells, no averaging of replicates) and removed two thresholds that could not work. |
+| Curve fitting | Mixed | Absolute-vs-relative IC50, censoring and the no-outlier-rejection stance are mine; the 4PL and leave-one-out code are the AI's. |
+| Database schema + load | Mostly AI | I specified that failed plates stay as `excluded_plate_failed` rows, so a failed assay stays distinguishable from one never run. |
+| App | Mixed | Architecture mine, settled before any app code: append-only ledger, database as a rebuilt mirror of it, the app calling the pipeline's `build()` rather than its own fitting code, every edit previewed before it commits (**A1–A18**). The AI wrote the Streamlit screens against that. |
+| Challenge 2 SQL | Mixed | Every judgment call mine (**S1–S10**); the AI wrote the SQL and ran the comparisons I asked for. |
+| Challenge 3 | Mixed | The frame and every elimination mine (**O0–O4**): causes enumerated before any was preferred, then eliminated against the internal-control rule. The AI ran the arithmetic and wrote the nine scripts in `open_problem/analysis/`. |
+| Tests | Mixed | I asked for tests pinned to hand-computed numbers. `tests/test_qc_math.py` recomputes normalization and Z′ longhand against what the pipeline stored. |
 
 ## Where the AI was wrong
 
-Several times, and in ways worth describing because the failure modes differ.
+**1. A fitted number reported as a measured one.** A table and chart labelled
+"Emax" carried `fit_bottom_pct`, the *fitted* lower plateau. ORG-LU-014 /
+osimertinib showed 21.7% when the observed median at the top dose was 83.0%. A
+4PL always returns a `bottom`, even where no data went near it. Reporting it
+**understated resistance in exactly the lines whose resistance mattered**, and
+systematically: the mean gap between fitted floor and observed Emax is **4.2
+points on the 29 curves that cross 50%, and 15.8 on the 11 that never do** —
+the fit drifts furthest where there is least data to hold it down. Hence the
+`plateau_observed` column (10 of 40 curves fail it) and `emax_viability_pct`
+reporting the observed median instead. On those 10 the two differ by 21.7
+points.
 
-**1. A silent bug introduced by an unrelated change.** When adding structured
-numbers to the log, the AI shadowed a variable in
-`verification.py::row_vehicle_depressed` — the dict holding the well values
-was overwritten by the dict holding the log fields. The lookup then came up
-empty for every plate, so the check returned `passed=False` everywhere and
-row P of MC384-10234 stopped being excluded. Nothing crashed. It only
-surfaced because the pipeline raises an `exclusion_unverified` flag rather
-than skipping quietly, and I noticed that flag in the run summary and asked
-about it.
+**2. Thresholds that sounded rigorous and could not fire.** A vehicle-CV limit
+of 20%: on this assay Z′ ≥ 0.5 already implies a vehicle CV under about 16%
+(measured cap 15.1–16.1% across all seven reads), so it could never fail a
+plate Z′ had passed. And a rule flagging plates with >20% of treatment wells
+above 100% viability: it fired on 4 of 7 reads **including the two healthiest**
+(Z′ 0.797 and 0.812) and on **neither plate that actually failed**, because at
+the inert end of a dilution series about half the wells sit above 100% by
+construction. Both removed.
 
-**2. Numbers presented with more confidence than they deserved.** Asked to
-summarise the results, the AI produced a table and a chart labelled "Emax"
-whose values were actually `fit_bottom_pct`, the *fitted* lower plateau. For
-curves that never cross 50% those differ enormously: ORG-LU-014 / osimertinib
-was shown as 21.7% when the wells never read below 83.0%. A 4PL always returns
-a `bottom`, even when no data went anywhere near it, and that number is an
-extrapolation rather than a measurement. Reporting it as the real effect
-**understated the resistance** of exactly the lines whose resistance mattered.
+**3. Confident claims about the repository that nobody had checked against the
+repository.** It justified a decision by citing two test functions by name;
+they did not exist. Its hand-computed QC test used the population standard
+deviation where the pipeline uses the sample one — the test failed and the
+pipeline was right (Z′ 0.801 vs 0.797, harmless until a plate sits near the 0.5
+threshold, so the choice is now pinned by a test). Plausible evidence that
+cannot be checked is the most dangerous output of these tools.
 
-The error is systematic, not incidental, which is what made it worth a schema
-change rather than a correction. The mean gap between the fitted floor and the
-worst viability actually observed is **4.4 points on the 29 curves that cross
-50%, and 15.8 on the 11 that never do** — the fit drifts furthest from the data
-precisely where there is least data to hold it down. This led to the
-`plateau_observed` column, which now marks the 10 of 40 curves whose fitted
-plateau is not supported by the wells, and to `emax_viability_pct` reporting
-the **observed** median at the top dose rather than the fitted floor. On those
-10 curves the two differ by 21.7 points on average.
+**4. A chart that silently stopped showing part of the data.** The
+dose-response plot's y-axis was hard-coded to `[-5, 125]`. The real maximum
+viability here is **200.0%**, so **24 wells** were drawn off-screen. Nothing was
+clipped or deleted — the database was correct and the plot looked normal
+without them. I found it by asking for the range of `viability_pct`, not by
+looking at the chart. The axis is part of the pipeline: a plot that cannot show
+a value has dropped it as surely as a filter would.
 
-**3. An internally inconsistent definition.** The pipeline reported the
-*relative* IC50 (the curve's inflection point) while censoring on the
-*absolute* criterion (crossing 50% of vehicle). So the decision whether to
-report a number and the number reported used different definitions, and two
-curves with near-identical plateaus came out as `>1 µM` and `=0.92 µM` in the
-same column. I asked what the IC50 definition actually was and where I had
-agreed to it, which is how this was found.
+**5. A number the query itself disproved, and a circular method under it.**
+`q1.sql` claimed the AUC/log(IC50) relationship held at "r >= 0.9998 for every
+compound". On the rows the query actually fits, paclitaxel is **0.727** and
+gemcitabine **0.934**; 0.9998 was true only after the two corrupt rows were
+removed. Worse, the curve arbitrating the one conflicting record was fitted *on
+gemcitabine*, and gemcitabine's r was low **because of the very row being
+judged**. The verdict was never in doubt (residuals 0.0078 vs 0.2022), but the
+justification was circular. The reference curve is now fitted only on unsuspect
+rows, which removes the circularity and makes the claim true (weakest r across
+ten compounds: 0.99983). A statistic quoted in a comment has to be computed on
+the same rows the code uses.
 
-**4. Thresholds that sounded rigorous and could not work.** The QC rules
-included a vehicle-CV limit of 20%. On this assay Z′ ≥ 0.5 already implies a
-vehicle CV under about 16%, so that rule could never fail a plate Z′ had
-passed — it only restated Z′ failures in other words. A second rule flagged
-plates where more than 20% of treatment wells read above 100% viability; it
-fired on 4 of 7 reads including the two healthiest plates and on neither
-plate that actually failed, because at the inert end of a dilution series
-about half the wells sit above 100% by construction. I challenged both and
-they were removed.
+**6. A rule shaped around the answer it was meant to find.** `q4` claims in its
+header to use rules rather than a list of known-bad identifiers. It did not,
+quite: a conflicting-duplicate branch existed for `copy_number` because
+`ORG-BR-333` is one, and an exact-duplicate branch for `variants` because
+`ORG-LU-371` is one — a branch exactly where a finding was already known. And
+because `ORG-LU-371 / BRCA1 p.Q1395*` is *both* a duplicate and mislabelled, it
+was counted twice, inflating the very total it belonged in. Duplicate detection
+now runs over all six tables at their stated grain, including the four that
+come back clean.
 
-**5. Fabricated citations.** At one point the AI justified a decision by
-citing two test functions by name as if they existed. They did not; the test
-directory held four smoke tests. Plausible-sounding evidence that cannot be
-checked is the most dangerous output of these tools, and the lesson I took
-is to verify every claim against the repository rather than against the
-assistant's summary of it.
+**7. The same flaw one check further on — and this one did miss a finding.**
+`q4`'s same-patient check fired when two models from one patient shared *no*
+mutation: general-sounding, and not. It caught PT-10036 and PT-10373 and missed
+**PT-10644**, whose two pancreatic models carry different KRAS codon-12 alleles
+(G12C+G12R vs G12V) and different TP53 hotspots (Y220C vs R273H). One shared
+SMAD4 passenger cleared a threshold of "shares nothing", though disagreeing on
+two truncal drivers is the stronger evidence of a swapped sample. Unlike item
+6, this cost a real finding — and `DECISIONS.md` had been calling PT-10644
+flagged when the query did not flag it. A second rule now tests for conflicting
+alleles in a shared gene. **A rule that happens to catch the cases you already
+know is not thereby a rule; the way to tell is to ask what it would miss.**
 
-**6. A chart that silently stopped showing part of the data.** The
-dose-response plot had its y-axis hard-coded to `[-5, 125]`. The real maximum
-viability in this dataset is **200.0%**, so 24 wells were drawn off-screen.
-Nothing was clipped, averaged or deleted — the numbers in the database were
-untouched and correct — and the plot looked entirely normal without them. I
-found it by asking for the actual range of `viability_pct` rather than by
-looking at the chart, which would not have revealed it. The lesson I took is
-that "don't clip values" is too narrow a rule: the axis is part of the
-pipeline, and a plot that cannot show a value has dropped it as surely as a
-filter would.
+**8. Biology stated past its evidence.** The KEAP1 co-mutation finding rests on
+**n = 2** and was written without that number. Osimertinib's two EGFR-mutant
+models were called "exactly the ones that respond" when five results are
+uncensored — they are the two most sensitive by a wide margin, which is the
+true and sufficient claim. And the colorectal G12C models were reported as the
+most sensitive in their tissue with no mention that colorectal G12C tumours
+respond poorly to sotorasib monotherapy in patients, through EGFR feedback that
+organoids in monoculture cannot reproduce. None of the numbers were wrong; the
+confidence around them was.
 
-**7. Queries written against a schema the AI had itself designed.** Three app
-queries read `compound` from `well_reads`, where that column does not exist —
-compound and concentration are normalized into `layout_wells`. Two screens
-would have crashed on first use. Separately, 8 of 48 curve selections raised
-a `TypeError` because `ORG-BR-045` rows carry `plateau_observed = false` and
-`fit_bottom_pct = NULL` together, a combination the formatting code assumed
-could not occur. Both were found by querying the database for the conditions
-the app would meet, not by clicking through it, and both are now pinned in
-`tests/test_app_display.py`.
+**9. Anchoring on the first plausible suspect.** The plate reader's PMT was
+replaced mid-programme and the post-repair reference plate reads 0.61× the old
+baseline, which the AI led with for several turns. It cannot be the cause:
+viability is a within-plate ratio, so a uniform detector change cancels. What settled it was reconciling the raw RLU
+rather than describing it — 2.0× seeding × 0.61× detector predicts **1.220
+against 1.1912 observed, a 2.4% error**. The trap underneath: raw RLU *rose*
+19% between screens, which looks like it exonerates the reader for entirely the
+wrong reason — seeding had doubled.
 
-**8. Two confident claims that were simply untrue.** The AI's own hand-computed
-QC test used the population standard deviation while the pipeline uses the
-sample standard deviation; the test failed, and the pipeline turned out to be
-right. On this plate the difference is Z′ 0.797 against 0.801 — harmless until
-a plate sits near the 0.5 threshold, where the wrong divisor passes a plate
-that should fail, so the choice is now pinned by a test. Separately, the AI
-proposed documenting that `config.load()` re-reads YAML on every call; it is
-decorated with `functools.lru_cache`, so the claim was false and would have
-shipped a fictional limitation into the README. Both are the same failure as
-item 5: plausible statements about the repository that nobody had checked
-against the repository.
+**10. A mechanism built on a single sequencing read.** It drafted ARID1A
+p.Q1306fs as the resistance mechanism — a frameshift in a tumour suppressor,
+appearing only at the later passage. It rests on **one alt read at 40× depth**.
+The draft gave the VAF (0.025) without the depth, which is exactly what makes
+such a call look like a real subclone. NOTCH1 p.A465T (3 reads at 150×) is the
+same shape. **O3** records the rule.
 
-**9. A comment that asserted a number the query itself disproved — and a
-circular method underneath it.** `q1.sql` claimed the AUC/log(IC50)
-relationship held at "r >= 0.9998 for every compound". Checked against the set
-the query actually fits, paclitaxel was **0.727** and gemcitabine **0.934**;
-the 0.9998 figure was true only after removing the two corrupt rows. Worse, the
-curve that arbitrates the one conflicting record is fitted *on gemcitabine*,
-and gemcitabine's r was low **because of the very row being judged** — the
-referee was contaminated by the defendant. The verdict was never in doubt
-(residuals 0.0078 vs 0.2022), but the justification was circular. The reference
-curve is now fitted only on rows that are not themselves suspect, which both
-removes the circularity and makes the claim true: the weakest correlation
-across all ten compounds is now 0.99983. The lesson is narrower than "check
-the numbers": a statistic quoted in a comment has to be computed on the same
-rows the code uses, not on a cleaner set that was convenient to measure.
+**11. A recommendation contradicting its own evidence, one message later.**
+Asked which frozen vial to thaw, it chose P15 — having just established that
+rack 2's labels were smudged and never checked against an identity test. P15 is
+in rack 2; P4 is in rack 3. The memo now names the rack for that reason.
 
-**10. Arithmetic that two methods disagreed about, and a wrong word.** The AI
-reported that 219 of the current results come from R2026.3 and wrote it into a
-comment. The correct figure is **218** — its audit query joined back to the
-table and double-counted the one conflicting duplicate pair. It surfaced only
-because a second method (tallying `release_id` in `q1.csv` itself) gave a
-different answer; the verification script now asserts the two agree. Separately
-the same comment described the releases as "incremental", implying each one
-adds to the last. They do not: 104 pairs in R2026.1 are absent from R2026.2 and
-191 in R2026.2 are absent from R2026.3, so no release is a superset of the one
-before. The conclusion drawn from it was right — resolve "current" per model ×
-compound, never per release — but the word was wrong, and a grader who checked
-would have found it.
-
-**11. A data-quality report that inflated its own findings, and churned between
-runs.** Two defects in `q4.sql`, both caught by verification rather than by
-reading it. First, `ORG-LU-371 / BRCA1 p.Q1395*` is itself a duplicated row
-*and* is mislabelled, so the row-level checks reported it twice and the total
-was 75 when it should have been 74 — a data-quality report should not be
-inflated by the duplication it is reporting. Second, running the same query
-twice on identical data produced different CSVs, because `STRING_AGG` without
-an `ORDER BY` leaves aggregation order unspecified. The findings were always
-the same; only the bytes moved. Three consecutive runs are now byte-identical,
-which matters because diffing output across releases is most of the reason to
-write it to CSV at all.
-
-**12. Rules quietly shaped around the answers they were meant to find.** `q4`
-claims in its own header to use rules rather than a list of known-bad
-identifiers. It did not, quite: there was a conflicting-duplicate branch for
-`copy_number` because `ORG-BR-333` is one, and an exact-duplicate branch for
-`variants` because `ORG-LU-371` is one — a branch existed exactly where a
-finding was already known. No output was wrong, and no finding was missed, but
-the methodology was weaker than advertised and a reviewer comparing the
-branches against the findings could have seen it. Duplicate detection now runs
-over all six tables at their stated grain, including the four that are clean,
-and the verification script asserts the expected count for each — **including
-the zeros**, which is the part that makes them rules.
-
-**13. The same flaw, one check further on — and this one did miss a finding.**
-Fixing the duplicate branches did not fix the habit. `q4`'s same-patient check
-fired when two models from one patient shared *no* mutation, a rule that reads
-as general and is not: it caught PT-10036 and PT-10373 and missed **PT-10644**,
-whose two pancreatic models carry different KRAS codon-12 alleles and different
-TP53 hotspots. One shared SMAD4 passenger was enough to clear a threshold of
-"shares nothing", even though disagreeing on two truncal drivers is the
-stronger evidence of a swapped sample. Unlike item 12, this one cost a real
-finding — and `DECISIONS.md` had been describing PT-10644 as flagged when the
-query did not flag it. A second rule now tests for conflicting alleles in a
-shared gene. The lesson: a rule that happens to catch the cases you already
-know is not thereby a rule, and the way to tell is to ask what it would miss.
-
-**14. Biology written more confidently than the evidence supports.** Three
-claims in `sql/README.md` outran their data. The KEAP1 co-mutation finding
-rests on **n = 2** and was stated without that number. Osimertinib's two
-EGFR-mutant models were called "exactly the ones that respond" when five
-results are uncensored — they are the two most sensitive by a wide margin,
-which is the true and still-sufficient claim. And the colorectal G12C models
-were reported as the most sensitive in their tissue with no mention that
-colorectal G12C tumours respond poorly to sotorasib monotherapy in patients,
-because of EGFR feedback that organoids in monoculture cannot reproduce. None
-of the numbers were wrong; the confidence around them was. The same pass added
-the two checks that should have been there first — adagrasib reproducing the
-split independently, and the untargeted agents failing to.
+**12. A baseline that made the finding look stronger than it is.** The first
+pass pooled both spring runs as a geometric mean for **≥68×**, and ≥281×
+against the 4 nM plate alone. R1 fails current QC and disagrees with R2 in
+*both* directions, so pooling inflates the headline on the plate we trust
+least. The defensible figure is **≥16.5×**. The superseded scripts are kept and
+labelled rather than deleted, because they are the working.
 
 ## What I verified by hand
 
-- **Data integrity.** `shasum -a 256 -c data/MANIFEST.sha256` reports 14/14
-  OK after every pipeline run; `data/` is mounted read-only in Docker.
-- **The rotation of MC384-10235.** Checked that LAYOUT-A's vehicle wells read
-  6,174 RLU against a kill median of 251,729 — exactly inverted — and that
-  rotating 180° restores the expected order.
-- **The row P exclusion.** Recomputed the vehicle medians by row (row P at
-  0.708× the plate median, every other row between 0.93× and 1.13×) and the
-  matched-dose comparison against row O (lower at all 10 of 10 doses). Pinned
-  both in `tests/test_row_p_exclusion.py`.
-- **The biology.** Checked that the targeted agents separate the lines their
-  genotype predicts and, equally important, that the untargeted cytotoxics do
-  *not*: gemcitabine's IC50 agrees within 7% across three lines. If the
-  pipeline were manufacturing differences, that control would have failed.
-- **The Challenge 2 biology, with the same control.** The G12C story is only
-  worth reporting if a second inhibitor reproduces it and unrelated drugs do
-  not. Adagrasib separates carriers from non-carriers by 0.440 in median AUC
-  against sotorasib's 0.397, while gemcitabine, paclitaxel, 5-FU, oxaliplatin
-  and trametinib all sit between −0.023 and +0.042. Also checked that no
-  sotorasib responder carries KEAP1, which is the result that would have
-  broken the co-mutation reading.
-- **The Z′/CV relationship**, by deriving the implied CV ceiling algebraically
-  and confirming it against all seven reads (15.1–16.1%).
-- **Database integrity**, with 16 referential and consistency checks — no
-  orphans, no excluded well without a reason, no failed plate carrying
-  numbers, no correction without a citation.
-- **The normalization and QC arithmetic**, recomputed longhand from the raw
-  wells and compared against every stored value, in `tests/test_qc_math.py` —
-  including on numbers chosen so the answer is checkable by inspection
-  (vehicle median 200,000 and kill median 0 make a well at 100,000 exactly
-  50% viable).
-- **That the preview tells the truth about consequences.** Excluding one
-  vehicle well on MC384-10233 reports 8 curves moved; I confirmed that
-  independently by diffing two builds, because a preview that understates its
-  own effect is worse than no preview.
-- **The SQL results, against a second implementation written separately.** The
-  four queries were checked by a pandas reimplementation derived from the
-  decisions rather than translated from the SQL, using different algorithms
-  (numpy least squares instead of `COVAR_POP`/`VAR_POP`, `groupby`/`sort`
-  instead of window functions) and compared cell by cell: **58 checks, 0
-  failures**. Matching row counts prove nothing; two independently written
-  implementations agreeing is the evidence. That comparison is what caught
-  items 10 and 11.
-- **Q2's tissue medians, longhand** from the sorted AUC lists, and the
-  below-median verdict recomputed on every row. I also tested the alternative
-  reference population rather than arguing about it: taking the median over
-  carriers only is capped at 3 of the 8 by arithmetic, so a stress test in
-  which every carrier responds superbly still flags only 3, while the tissue
-  median flags 8 of 8.
-- **That the SQL output is reproducible**, by running `docker compose run --rm
-  sql` three times and diffing — which is how item 11 was found.
-- **A clean-room run**: `--no-cache` image rebuild with `outputs/` and
-  `logs/` deleted, reproducing identical results.
+Most of it was biology, and the method was the same each time: go back to the
+document where the claim was made and test it against the data.
+
+- **The bench notes and lab messages.** Not taken on trust: every annotation in
+  `config/annotations.yaml` is gated on a check in `pipeline/verification.py`
+  and is applied only if that check passes. The claim the whole Challenge 3
+  discordance rests on is JK's message of 19 Mar — *"trametinib came out
+  beautifully, IC50 ~4 nM! Z′ was a bit low on that plate (0.36) but it
+  passes."* It traces to R1, which passed the rule in force then and fails the
+  rule now; its co-run sibling R2 puts the same compound at **60.6 nM**. The
+  headline was one noisy plate, not the spring baseline.
+- **Whether 2×VAF is a carrier fraction at all.** Doubling VAF to get the
+  fraction of cells carrying a mutation assumes the locus is heterozygous and
+  diploid. Challenge 2 has the copy-number table to test that, and it fails
+  often: **32 of the 112 variants with a copy-number call sit in a gene that is
+  gained or lost in that same model**. ORG-PA-782 carries TP53 p.R175H at VAF
+  0.769 in a gene at **one copy** — doubling it claims 154% of cells. The
+  Challenge 3 packet has no copy-number column at all, so for MAP2K1 p.Q56P
+  (VAF 0.04 → 0.28, depths 550× and 571×) the 8% → 56% conversion is an
+  assumption I could not check. The memo says so rather than reporting it as a
+  measurement.
+- **The negative controls, in both directions.** A genotype split is only real
+  if a second drug against the same target reproduces it and unrelated drugs do
+  not. Adagrasib reproduces the G12C split at **+0.440** median AUC against
+  sotorasib's **+0.397**, while the other eight compounds sit between
+  **−0.044 and +0.042**; gemcitabine's IC50 spans just **7.1%** across three
+  lines (0.0379–0.0406 µM). If the pipeline were manufacturing differences,
+  those controls would have failed. I also checked that no sotorasib responder
+  carries KEAP1 — the result that would have broken the co-mutation reading.
+- **The normalization and QC arithmetic, longhand** from the raw wells against
+  every stored value (`tests/test_qc_math.py`), including on numbers chosen so
+  the answer is checkable by inspection: vehicle median 200,000 and kill median
+  0 make a well at 100,000 exactly 50% viable.
+- **Every number in the Challenge 3 memo, re-derived from the CSVs** — Z′, the
+  spring IC50, both Emax figures, the VAF move, the four co-plated
+  fold-changes, the germline match, the thaw count and the rack assignments.
+  All sixteen agree. `open_problem/make_figure.py` reads the CSVs and prints
+  its derivation, so nothing is typed into the plotting code.
+- **The SQL, against a second implementation.** I re-derived all four queries in
+  pandas from the decisions rather than by translating the SQL — numpy least
+  squares instead of `COVAR_POP`/`VAR_POP`, `groupby`/`sort` instead of window
+  functions — and compared cell by cell. Matching row counts prove nothing; two
+  independent implementations agreeing is the evidence. *(Scratch work, not in
+  the repo.)*
